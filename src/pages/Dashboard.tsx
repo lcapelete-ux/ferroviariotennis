@@ -435,7 +435,7 @@ ${window.location.origin}`;
 
   const isFetchingRef = useRef(false);
   const lastFetchTimeRef = useRef(0);
-  const swipeTouchStartXRef = useRef<number | null>(null);
+  const swipeTouchStartRef = useRef<{ x: number; y: number } | null>(null);
   const dayTabsRef = useRef<HTMLDivElement>(null);
 
   const fetchInitialData = useCallback(async (force = false) => {
@@ -2018,14 +2018,23 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                 {/* Swipeable slots area */}
                 <div
                   className="space-y-3"
-                  onTouchStart={(e) => { swipeTouchStartXRef.current = e.touches[0].clientX; }}
+                  onTouchStart={(e) => {
+                    swipeTouchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+                  }}
                   onTouchEnd={(e) => {
-                    if (swipeTouchStartXRef.current === null) return;
-                    const delta = e.changedTouches[0].clientX - swipeTouchStartXRef.current;
-                    swipeTouchStartXRef.current = null;
-                    if (Math.abs(delta) < 50) return;
-                    const next = addDays(selectedDate, delta < 0 ? 1 : -1);
-                    if (delta < 0 && !isBookingOpen(next) && profile?.role !== 'admin') return;
+                    const start = swipeTouchStartRef.current;
+                    if (!start) return;
+                    swipeTouchStartRef.current = null;
+                    const deltaX = e.changedTouches[0].clientX - start.x;
+                    const deltaY = e.changedTouches[0].clientY - start.y;
+                    // Ignore vertical scrolling: only treat this as a day-swipe once the
+                    // gesture is clearly horizontal (not just drift accumulated while
+                    // scrolling the list up/down), otherwise scrolling can silently
+                    // change the selected day.
+                    if (Math.abs(deltaX) < 50) return;
+                    if (Math.abs(deltaX) < Math.abs(deltaY) * 1.5) return;
+                    const next = addDays(selectedDate, deltaX < 0 ? 1 : -1);
+                    if (deltaX < 0 && !isBookingOpen(next) && profile?.role !== 'admin') return;
                     setSelectedDate(next);
                     if (!weekDays.some(d => isSameDay(d, next))) setCurrentDate(next);
                   }}
