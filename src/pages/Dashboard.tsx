@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useAuth } from '../context/AuthContext';
-import { Booking, UserProfile, Championship, ChampionshipRegistration, ChampionshipMatch, SetScore } from '../types';
+import { Booking, UserProfile, Championship, ChampionshipRegistration, ChampionshipMatch, SetScore, DirtyCourtWarning } from '../types';
 import { format, startOfWeek, addDays, isSameDay, parseISO, setHours, setMinutes, isBefore, addMinutes, isAfter, getDay, isWithinInterval, addHours, subHours } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { isBookingOpen, getAvailableSlots, isDoublesOnly, calculateEndTime, getBookingLimit, isFridayOpenPlay as checkFridayOpenPlay } from '../utils/bookingRules';
@@ -85,6 +85,7 @@ export default function Dashboard() {
   const [editingBooking, setEditingBooking] = useState<Booking | null>(null);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [dismissedNotifications, setDismissedNotifications] = useState<string[]>([]);
+  const [dirtyCourtWarnings, setDirtyCourtWarnings] = useState<DirtyCourtWarning[]>([]);
   const [isEditingProfile, setIsEditingProfile] = useState(false);
   const [hasShared, setHasShared] = useState(false);
   const [users, setUsers] = useState<UserProfile[]>([]);
@@ -628,6 +629,18 @@ ${window.location.origin}`;
     };
   }, [profile?.uid, dismissedNotifications]);
 
+  // Dirty-court warnings targeting the logged-in user, still unseen.
+  useEffect(() => {
+    if (!profile?.uid) return;
+    const q = query(collection(db, 'dirty_court_warnings'), where('userId', '==', profile.uid), where('seen', '==', false));
+    const unsub = onSnapshot(q, (snap) => {
+      setDirtyCourtWarnings(snap.docs.map(d => d.data() as DirtyCourtWarning));
+    }, (error) => {
+      console.warn('Dirty court warnings snapshot error:', error);
+    });
+    return () => unsub();
+  }, [profile?.uid]);
+
   const handleBooking = async (date: Date, startTime: string, courtId: 'court1' | 'court2', type: 'single' | 'double') => {
     if (!profile) return;
 
@@ -863,6 +876,13 @@ ${window.location.origin}`;
 
         await batch.commit();
 
+        // Deliver any pending "quadra suja" warning now that the user made a new booking.
+        if (dirtyCourtWarnings.length > 0) {
+          const warnBatch = writeBatch(db);
+          dirtyCourtWarnings.forEach(w => warnBatch.update(doc(db, 'dirty_court_warnings', w.id), { seen: true }));
+          warnBatch.commit().catch(() => {});
+        }
+
         showAlert("Sucesso", fixed ? "Aula fixa agendada!" : "Reserva confirmada!", "success");
         
         // Reset all booking-related states
@@ -1064,6 +1084,79 @@ ${window.location.origin}`;
           console.error('Error reporting empty court:', err);
           handleFirestoreError(err, OperationType.WRITE, 'admin_alerts');
           showAlert("Erro ao Reportar", err.message || "Não foi possível processar o reporte.", "error");
+        } finally {
+          setIsBookingLoading(false);
+        }
+      },
+      undefined,
+      "Sim, Reportar"
+    );
+  };
+
+  // Any member can flag that the court was left dirty after a match. The
+  // players involved get a warning delivered on their next booking, and the
+  // board sees it in Admin → Penalidades (for possible punição).
+  const handleReportDirtyCourt = (booking: Booking) => {
+    if (!profile) return;
+    const accusedLabel = booking.userName + (booking.opponentName ? ` / ${booking.opponentName}` : '');
+    showConfirm(
+      "Acusar Quadra Suja",
+      `Confirma que ${accusedLabel} deixou a quadra suja (sem varrer/arrastar o saibro)? Os envolvidos serão avisados no próximo agendamento deles, e a diretoria será notificada.`,
+      async () => {
+        try {
+          setIsBookingLoading(true);
+          const nowIso = new Date().toISOString();
+          const batch = writeBatch(db);
+
+          // 1. Notify the board — visible in Admin → Penalidades.
+          const alertRef = doc(collection(db, 'admin_alerts'));
+          batch.set(alertRef, {
+            id: alertRef.id,
+            userId: booking.userId,
+            userName: booking.userName,
+            userPhone: booking.userPhone || '',
+            bookingId: booking.id,
+            bookingDate: booking.date || 'Fixo',
+            bookingTime: booking.startTime,
+            type: 'dirty_court_report',
+            reporterId: profile.uid,
+            reporterName: profile.fullName,
+            created_at: nowIso,
+            read: false,
+          });
+
+          // 2. Warn each registered player involved — delivered on their next booking.
+          const targets: { uid: string; name: string }[] = [{ uid: booking.userId, name: booking.userName }];
+          if (booking.partnerId && booking.partnerId !== 'Visitante') {
+            targets.push({ uid: booking.partnerId, name: booking.partnerName || 'Parceiro' });
+          }
+          targets.forEach(t => {
+            if (!t.uid) return;
+            const warnRef = doc(collection(db, 'dirty_court_warnings'));
+            batch.set(warnRef, {
+              id: warnRef.id,
+              bookingId: booking.id,
+              courtId: booking.courtId,
+              bookingDate: booking.date || 'Fixo',
+              startTime: booking.startTime,
+              userId: t.uid,
+              userName: t.name,
+              reporterId: profile.uid,
+              reporterName: profile.fullName,
+              seen: false,
+              created_at: nowIso,
+            });
+          });
+
+          await batch.commit();
+          showAlert("Sucesso", "Acusação registrada. Os envolvidos serão avisados no próximo agendamento deles.", "success");
+        } catch (err: any) {
+          console.error('Error reporting dirty court:', err);
+          const code = err?.code || '';
+          const msg = code === 'permission-denied'
+            ? 'Permissão negada pelo Firestore. Confirme que as regras foram publicadas.'
+            : (err?.message || String(err));
+          showAlert("Erro ao Reportar", msg, "error");
         } finally {
           setIsBookingLoading(false);
         }
@@ -1361,6 +1454,9 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
     const reportStartTime = addMinutes(slotDateTime, 20);
     const isCurrentlyHappening = isPast && isBefore(new Date(), slotEndDateTime);
     const canReportEmpty = isAfter(new Date(), reportStartTime) && isBefore(new Date(), slotEndDateTime);
+    // Dirty-court accusations stay open for 24h after the match ends — long enough for
+    // the next person to notice the court wasn't swept when they show up for theirs.
+    const canReportDirty = isAfter(new Date(), slotEndDateTime) && isBefore(new Date(), addHours(slotEndDateTime, 24));
 
     if (slotBooking) {
       const isProfessorOfThisBooking = slotBooking.professorName === profile?.fullName;
@@ -1461,12 +1557,21 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
               </>
             )}
             {canReportEmpty && !isMyBooking && (
-              <button 
+              <button
                 onClick={() => handleReportEmptyCourt(slotBooking)}
                 className="text-[10px] text-amber-600 hover:text-amber-800 font-medium bg-amber-50 px-2 py-1 rounded-md border border-amber-200"
                 title="Reportar que a quadra está vazia"
               >
                 Acusar Vazia
+              </button>
+            )}
+            {canReportDirty && !isMyBooking && (
+              <button
+                onClick={() => handleReportDirtyCourt(slotBooking)}
+                className="text-[10px] text-red-600 hover:text-red-800 font-medium bg-red-50 px-2 py-1 rounded-md border border-red-200"
+                title="Reportar que a quadra foi deixada suja (até 24h após o jogo)"
+              >
+                Quadra Suja
               </button>
             )}
           </div>
@@ -1820,6 +1925,40 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                       <X className="w-4 h-4" />
                     </button>
                   </div>
+                </div>
+              ))}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence>
+          {dirtyCourtWarnings.length > 0 && (
+            <motion.div
+              initial={{ opacity: 0, y: -20 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -20 }}
+              className="mb-6 space-y-2"
+            >
+              {dirtyCourtWarnings.map(w => (
+                <div key={w.id} className="bg-red-50 border border-red-200 rounded-2xl p-4 flex justify-between items-start gap-3 shadow-sm">
+                  <div className="flex gap-3 items-start">
+                    <div className="w-10 h-10 bg-red-100 rounded-full flex items-center justify-center shrink-0">
+                      <AlertCircle className="w-5 h-5 text-red-600" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-black text-red-900 uppercase tracking-tight">Aviso da Diretoria</p>
+                      <p className="text-xs text-red-800 mt-0.5 leading-relaxed">
+                        Você não limpou a quadra da última vez ({w.courtId === 'court1' ? 'Quadra 1' : 'Quadra 2'} • {fmtDate(w.bookingDate, 'dd/MM', undefined, 'aula fixa')} às {w.startTime}). Por favor, limpe a quadra (varra/arraste o saibro) após o seu próximo jogo para não tomar punições da diretoria.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => updateDoc(doc(db, 'dirty_court_warnings', w.id), { seen: true }).catch(() => {})}
+                    className="p-1.5 text-red-400 hover:text-red-600 shrink-0"
+                    title="Ciente"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
               ))}
             </motion.div>

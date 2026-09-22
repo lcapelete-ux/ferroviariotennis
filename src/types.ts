@@ -22,11 +22,27 @@ export interface AdminAlert {
   bookingId: string;
   bookingDate: string;
   bookingTime: string;
-  type: 'late_cancellation_attempt' | 'no_show_report' | 'empty_court_report';
+  type: 'late_cancellation_attempt' | 'no_show_report' | 'empty_court_report' | 'dirty_court_report';
   reporterId?: string;
   reporterName?: string;
   created_at: string;
   read: boolean;
+}
+
+// A warning shown to a player who was reported for leaving the court dirty.
+// One doc per accused player, so each can be delivered/acknowledged independently.
+export interface DirtyCourtWarning {
+  id: string;
+  bookingId: string;
+  courtId: 'court1' | 'court2';
+  bookingDate: string; // display label — date or "Fixo"
+  startTime: string;
+  userId: string;      // the accused player this warning targets
+  userName: string;
+  reporterId: string;
+  reporterName: string;
+  seen: boolean;        // marked true once delivered on the user's next booking
+  created_at: string;
 }
 
 export interface Booking {

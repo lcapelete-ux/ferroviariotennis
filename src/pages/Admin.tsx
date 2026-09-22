@@ -1885,13 +1885,20 @@ export default function Admin() {
                         {alert.type === 'late_cancellation_attempt' ? (
                           <>
                             <h4 className="text-sm font-bold text-zinc-900 truncate">{alert.userName}</h4>
-                            <p className="text-xs text-zinc-500">Tentou cancelar o agendamento de {format(parseISO(alert.bookingDate), 'dd/MM')} às {alert.bookingTime}</p>
+                            <p className="text-xs text-zinc-500">Tentou cancelar o agendamento de {fmt(alert.bookingDate, 'dd/MM')} às {alert.bookingTime}</p>
+                          </>
+                        ) : alert.type === 'dirty_court_report' ? (
+                          <>
+                            <h4 className="text-sm font-bold text-red-700">🧹 Quadra Suja Reportada</h4>
+                            <p className="text-xs text-zinc-700">
+                              <span className="font-bold">{alert.reporterName}</span> reportou que <span className="font-bold">{alert.userName}</span> deixou a quadra suja ({fmt(alert.bookingDate, 'dd/MM')} às {alert.bookingTime}). Os envolvidos já foram avisados para o próximo jogo.
+                            </p>
                           </>
                         ) : (
                           <>
                             <h4 className="text-sm font-bold text-red-700">Quadra Vazia Reportada</h4>
                             <p className="text-xs text-zinc-700">
-                              <span className="font-bold">{alert.reporterName}</span> reportou que a quadra estava vazia no horário de <span className="font-bold">{alert.userName}</span> ({format(parseISO(alert.bookingDate), 'dd/MM')} às {alert.bookingTime}).
+                              <span className="font-bold">{alert.reporterName}</span> reportou que a quadra estava vazia no horário de <span className="font-bold">{alert.userName}</span> ({fmt(alert.bookingDate, 'dd/MM')} às {alert.bookingTime}).
                             </p>
                           </>
                         )}

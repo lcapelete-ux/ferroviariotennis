@@ -182,8 +182,16 @@ service cloud.firestore {
 
     function isValidAlert(data) {
       return hasRequiredFields(['userId', 'userName', 'bookingId', 'type', 'read', 'created_at']) &&
-             data.type in ['late_cancellation_attempt', 'no_show_report', 'empty_court_report'] &&
+             data.type in ['late_cancellation_attempt', 'no_show_report', 'empty_court_report', 'dirty_court_report'] &&
              data.read is bool &&
+             isValidDateString(data.created_at);
+    }
+
+    function isValidDirtyCourtWarning(data) {
+      return hasRequiredFields(['bookingId', 'courtId', 'userId', 'userName', 'reporterId', 'reporterName', 'seen', 'created_at']) &&
+             data.courtId in ['court1', 'court2'] &&
+             data.reporterId == request.auth.uid &&
+             data.seen is bool &&
              isValidDateString(data.created_at);
     }
 
@@ -314,6 +322,15 @@ service cloud.firestore {
       allow read: if isAdmin();
       allow create: if isAuthenticated() && isValidMaintenanceReport(request.resource.data);
       allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /dirty_court_warnings/{warningId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isValidDirtyCourtWarning(request.resource.data);
+      // Only the accused player may acknowledge their own warning (mark it seen).
+      allow update: if isAuthenticated() && resource.data.userId == request.auth.uid &&
+                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seen']);
       allow delete: if isAdmin();
     }
 
