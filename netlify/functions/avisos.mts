@@ -29,8 +29,15 @@ const PUSH_HOSTS = /^https:\/\/([\w-]+\.)*(googleapis\.com|push\.apple\.com|push
 
 interface Device { uid: string; subscription: PushSubscription }
 
-const json = (body: unknown, status = 200) =>
-  Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+const HEADERS = {
+  'Cache-Control': 'no-store',
+  // O app também é aberto pelo GitHub Pages, que não tem servidor e chama este.
+  'Access-Control-Allow-Origin': 'https://lcapelete-ux.github.io',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+  'Access-Control-Max-Age': '86400',
+};
+
+const json = (body: unknown, status = 200) => Response.json(body, { status, headers: HEADERS });
 
 const store = () => getStore({ name: 'avisos', consistency: 'strong' });
 const deviceKey = (endpoint: string) => `devices/${createHash('sha256').update(endpoint).digest('hex')}`;
@@ -74,7 +81,7 @@ async function subscribe(uid: string, token: string, subscription: PushSubscript
   return json({ ok: true });
 }
 
-async function notify(uid: string, token: string, source: unknown, id: unknown) {
+async function notify(token: string, source: unknown, id: unknown, endpoint: unknown) {
   if ((source !== 'slot_notifications' && source !== 'club_notices') || typeof id !== 'string' || !/^[\w-]{1,200}$/.test(id)) {
     return json({ error: 'Aviso inválido.' }, 400);
   }
@@ -83,43 +90,49 @@ async function notify(uid: string, token: string, source: unknown, id: unknown) 
   if (Date.now() - found.createTime > MAX_AGE) return json({ error: 'Aviso antigo.' }, 409);
 
   // A hora de criação do documento entra na chave: garante um envio só por aviso
-  // e, contando a pasta da hora, limita quantos saem.
+  // (publicado de novo depois de resolvido, é outro aviso) e, contando a pasta da
+  // hora, limita quantos saem.
   const db = store();
   const hour = Math.floor(found.createTime / HOUR);
   const { blobs: sentThisHour } = await db.list({ prefix: `sent/${hour}/` });
   if (sentThisHour.length >= MAX_PER_HOUR) return json({ error: 'Muitos avisos nesta hora.' }, 429);
-  const { modified } = await db.setJSON(`sent/${hour}/${source}/${id}`, true, { onlyIfNew: true });
+  const { modified } = await db.setJSON(`sent/${hour}/${source}/${id}/${found.createTime}`, true, { onlyIfNew: true });
   if (!modified) return json({ sent: 0, duplicate: true });
 
   const notice = { ...found.fields, kind: source === 'slot_notifications' ? 'released' : found.fields.kind } as unknown as ClubNotice;
   const payload = JSON.stringify({ ...noticeText(notice), tag: id });
-  const urgent = notice.kind === 'released' || notice.kind === 'empty';
   const { publicKey, privateKey } = await vapidKeys();
+  // Os serviços de push só aceitam contato https.
+  const subject = (process.env.URL || `https://${firebaseConfig.authDomain}`).replace(/^http:/, 'https:');
   const options = {
-    vapidDetails: { subject: process.env.URL || `https://${firebaseConfig.authDomain}`, publicKey, privateKey },
+    vapidDetails: { subject, publicKey, privateKey },
     // Celular desligado: entrega ao religar, mas só enquanto o aviso ainda valer.
     TTL: Math.round(Math.min(Math.max(Date.parse(notice.expiresAt) - Date.now() || 0, 60_000), 24 * HOUR) / 1000),
-    urgency: urgent ? ('high' as const) : ('normal' as const),
+    urgency: 'high' as const, // com prioridade menor, celular parado só toca quando for mexido
   };
 
+  // Quem avisou não precisa ser avisado: fica de fora só o aparelho de onde saiu.
+  const own = typeof endpoint === 'string' ? deviceKey(endpoint) : null;
   const { blobs: devices } = await db.list({ prefix: 'devices/' });
-  const queue = devices.map(b => b.key);
+  const queue = devices.map(b => b.key).filter(key => key !== own);
   let sent = 0, failed = 0;
   await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
     for (let key = queue.pop(); key; key = queue.pop()) {
       const device = (await db.get(key, { type: 'json' })) as Device | null;
-      if (!device || device.uid === uid) continue; // quem avisou não precisa ser avisado
+      if (!device) continue;
       try {
         await webpush.sendNotification(device.subscription, payload, options);
         sent++;
       } catch (err) {
-        const status = (err as { statusCode?: number }).statusCode;
+        const { statusCode: status, body } = err as { statusCode?: number; body?: string };
         // 404/410: a pessoa desinstalou ou bloqueou. Esquece o aparelho.
         if (status === 404 || status === 410) await db.delete(key);
-        else { failed++; console.error('[avisos] falha no envio:', status ?? err); }
+        else { failed++; console.error('[avisos] falha no envio:', status ?? err, body ?? ''); }
       }
     }
   }));
+
+  console.log(`[avisos] ${notice.kind}: tocou ${sent} de ${devices.length} aparelhos, ${failed} falhas`);
 
   const { blobs: old } = await db.list({ prefix: 'sent/' });
   await Promise.all(old.filter(b => Number(b.key.split('/')[1]) < hour - 1).map(b => db.delete(b.key)));
@@ -127,6 +140,7 @@ async function notify(uid: string, token: string, source: unknown, id: unknown) 
 }
 
 export default async (req: Request) => {
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: HEADERS });
   try {
     if (req.method === 'GET') return json({ publicKey: (await vapidKeys()).publicKey });
     if (req.method !== 'POST') return json({ error: 'Método não permitido.' }, 405);
@@ -144,7 +158,7 @@ export default async (req: Request) => {
         if (typeof body.endpoint === 'string') await store().delete(deviceKey(body.endpoint));
         return json({ ok: true });
       case 'notify':
-        return await notify(uid, token, body.source, body.id);
+        return await notify(token, body.source, body.id, body.endpoint);
       default:
         return json({ error: 'Pedido inválido.' }, 400);
     }

@@ -5,14 +5,17 @@ import type { ClubNotice, NoticeSource } from './utils/notices';
 // Avisos para todos os sócios: grava no Firestore (aparece dentro do app) e pede
 // ao servidor para tocar o celular de quem ativou.
 
-const API = '/api/avisos';
 const BASE = import.meta.env.BASE_URL;
+// O servidor roda no Netlify. Aberto pelo endereço do GitHub (que fica numa
+// subpasta), o app chama esse mesmo servidor: o celular toca venha o aviso de
+// onde vier.
+const API = `${BASE === '/' ? '' : 'https://ferroviariotennis.netlify.app'}/api/avisos`;
 const SYNC_KEY = 'ffc_push_sync';
 
 export type PushState = 'unavailable' | 'install-first' | 'blocked' | 'off' | 'on';
 
-// O servidor só existe quando o Netlify publica a partir do GitHub. Em envio por
-// ZIP a resposta não é a esperada, e tudo que é push fica escondido no app.
+// O servidor só existe quando o Netlify publica a partir do GitHub. Depois de um
+// envio por ZIP ele some, e tudo que é push fica escondido no app.
 let keyRequest: Promise<string | null> | null = null;
 const serverKey = () => {
   keyRequest ??= fetch(API)
@@ -110,7 +113,9 @@ export async function refreshPush() {
 /** Toca o celular de quem ativou. Nunca lança erro: a ação principal já foi feita. */
 export async function pushNotice(source: NoticeSource, id: string) {
   try {
-    if (await serverKey()) await call({ action: 'notify', source, id });
+    if (!(await serverKey())) return;
+    const own = await currentSubscription().catch(() => null); // este aparelho não precisa tocar
+    await call({ action: 'notify', source, id, endpoint: own?.endpoint });
   } catch (err) {
     console.warn('[avisos] push não enviado:', err);
   }
