@@ -16,6 +16,19 @@ export default defineConfig(({mode}) => {
                             '@': path.resolve(__dirname, '.'),
                   },
           },
+          build: {
+                  rollupOptions: {
+                            output: {
+                                      // Bibliotecas em arquivos próprios: numa atualização do app o
+                                      // celular baixa de novo só o que mudou.
+                                      manualChunks(id: string) {
+                                                if (/node_modules\/(react|react-dom|react-router|react-router-dom|scheduler)\//.test(id)) return 'react';
+                                                if (/node_modules\/@firebase\/(app|auth|component|firestore|logger|util|webchannel-wrapper)\//.test(id)) return 'firebase';
+                                                if (/node_modules\/(motion|motion-dom|motion-utils|framer-motion)\//.test(id)) return 'motion';
+                                      },
+                            },
+                  },
+          },
           server: {
                   // HMR is disabled in AI Studio via DISABLE_HMR env var.
             // Do not modify — file watching is disabled to prevent flickering during agent edits.

@@ -1,17 +1,21 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { Booking, UserProfile, Championship, ChampionshipRegistration, ChampionshipMatch, SetScore, DirtyCourtWarning } from '../types';
-import { format, startOfWeek, addDays, isSameDay, parseISO, setHours, setMinutes, isBefore, addMinutes, isAfter, getDay, isWithinInterval, addHours, subHours } from 'date-fns';
+import { format, startOfWeek, addDays, isSameDay, parseISO, setHours, setMinutes, isBefore, addMinutes, isAfter, getDay, isWithinInterval, addHours, subHours, differenceInCalendarWeeks } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { isBookingOpen, getAvailableSlots, isDoublesOnly, calculateEndTime, getBookingLimit, isFridayOpenPlay as checkFridayOpenPlay } from '../utils/bookingRules';
 import { setWinner, matchWinnerFromSets, needsThirdSet, trimSets, formatSetsScore, setsWonCount } from '../utils/tennisScore';
-import { LogOut, User as UserIcon, Users, Calendar, Info, Clock, AlertCircle, Check, X, CalendarCheck, CalendarOff, GraduationCap, Edit2, Trash2, LayoutGrid, List, CalendarDays, UserCheck, Bell, BellRing, Smartphone, Trophy, UserPlus, Shield, Share2, RefreshCw, Menu, ChevronLeft, ChevronRight, Wrench, FileText } from 'lucide-react';
+import { LogOut, User as UserIcon, Users, Calendar, Info, Clock, AlertCircle, Check, X, CalendarCheck, CalendarOff, GraduationCap, Edit2, Trash2, LayoutGrid, List, CalendarDays, UserCheck, Bell, Lightbulb, Smartphone, Trophy, UserPlus, Shield, Share2, RefreshCw, Menu, ChevronLeft, ChevronRight, Wrench, FileText } from 'lucide-react';
 import { logout, auth, db, handleFirestoreError, OperationType } from '../firebase';
-import { collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, getDocs, query, where, orderBy, limit, getDoc, writeBatch } from 'firebase/firestore';
+import { collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, getDocs, getDocsFromServer, query, where, orderBy, limit, getDoc, writeBatch, type QuerySnapshot, type WriteBatch } from 'firebase/firestore';
 import { useNavigate } from 'react-router-dom';
 import clsx from 'clsx';
 import Modal from '../components/Modal';
 import { motion, AnimatePresence } from 'motion/react';
+import NoticeList from '../components/NoticeList';
+import PushOptIn from '../components/PushOptIn';
+import { publishNotice, pushNotice, refreshPush } from '../avisos';
+import { courtName, type ClubNotice, type CourtId } from '../utils/notices';
 
 import { useSettings } from '../context/SettingsContext';
 
@@ -37,20 +41,51 @@ const fmtDate = (
 };
 
 /**
- * Next calendar date a fixed (weekly) booking is due to occur, skipping dates
- * already provisionally released (exceptDates). Searches up to ~8 weeks ahead
- * so clicking the "release" action repeatedly queues up further weeks too.
+ * Next time a fixed (weekly) lesson is due to start, skipping dates already
+ * provisionally released (exceptDates) and today's lesson once it has started.
+ * Searches ~8 weeks ahead so releasing repeatedly queues up further weeks too.
  */
 const nextFixedOccurrence = (booking: Booking): Date => {
-  const today = new Date();
+  const now = new Date();
+  const [h, m] = booking.startTime.split(':').map(Number);
   for (let i = 0; i < 60; i++) {
-    const candidate = addDays(today, i);
-    if (candidate.getDay() === booking.dayOfWeek && !booking.exceptDates?.includes(format(candidate, 'yyyy-MM-dd'))) {
-      return candidate;
+    const start = setHours(setMinutes(addDays(now, i), m), h);
+    if (start.getDay() === booking.dayOfWeek && start > now && !booking.exceptDates?.includes(format(start, 'yyyy-MM-dd'))) {
+      return start;
     }
   }
-  return today;
+  return now;
 };
+
+const permissionHint = (err: any) => err?.code === 'permission-denied'
+  ? 'Permissão negada pelo Firestore. Confirme que as regras foram publicadas.'
+  : (err?.message || String(err));
+
+const DISMISSED_KEY = 'ffc_dismissed_notices';
+const readDismissed = (): string[] => {
+  try { return JSON.parse(localStorage.getItem(DISMISSED_KEY) || '[]'); } catch { return []; }
+};
+
+/** Placeholder while the agenda loads: showing "Agendar" before knowing what is
+ *  taken would invite people to book on top of someone else. */
+const AgendaSkeleton = ({ offline }: { offline: boolean }) => (
+  <div className="space-y-3" aria-busy="true">
+    {offline && (
+      <p className="text-center text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-3">
+        Sem conexão com a internet. A agenda aparece assim que ela voltar.
+      </p>
+    )}
+    {[0, 1, 2, 3].map(i => (
+      <div key={i} className="bg-white rounded-2xl border border-zinc-100 p-4 animate-pulse">
+        <div className="h-4 w-16 bg-zinc-100 rounded mb-4" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="h-20 bg-zinc-100 rounded-xl" />
+          <div className="h-20 bg-zinc-100 rounded-xl" />
+        </div>
+      </div>
+    ))}
+  </div>
+);
 
 const TennisCourt = ({ className }: { className?: string }) => (
   <svg viewBox="0 0 100 150" fill="none" xmlns="http://www.w3.org/2000/svg" className={className}>
@@ -83,7 +118,10 @@ export default function Dashboard() {
   const [scoreSets, setScoreSets] = useState<SetScore[]>([{ p1: '', p2: '' }, { p1: '', p2: '' }, { p1: '', p2: '' }]);
   const [scoreWinner, setScoreWinner] = useState<string | null>(null);
   const [savingScore, setSavingScore] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loadedRange, setLoadedRange] = useState('');
+  const [fixedReady, setFixedReady] = useState(false);
+  const [offline, setOffline] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const [activeTab, setActiveTab] = useState<'calendar' | 'ranking' | 'professor' | 'my-bookings' | 'free-slots' | 'profile' | 'admin-professors' | 'championships' | 'maintenance-report' | 'rules'>('calendar');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [maintenanceReportMessage, setMaintenanceReportMessage] = useState('');
@@ -99,8 +137,11 @@ export default function Dashboard() {
     type: 'single' | 'double';
   } | null>(null);
   const [editingBooking, setEditingBooking] = useState<Booking | null>(null);
-  const [notifications, setNotifications] = useState<any[]>([]);
-  const [dismissedNotifications, setDismissedNotifications] = useState<string[]>([]);
+  const [releasedNotices, setReleasedNotices] = useState<ClubNotice[]>([]);
+  const [clubNotices, setClubNotices] = useState<ClubNotice[]>([]);
+  const [dismissedNotices, setDismissedNotices] = useState<string[]>(readDismissed);
+  const [clock, setClock] = useState(() => Date.now());
+  const [reportCourt, setReportCourt] = useState<CourtId>('court1');
   const [dirtyCourtWarnings, setDirtyCourtWarnings] = useState<DirtyCourtWarning[]>([]);
   const [isEditingProfile, setIsEditingProfile] = useState(false);
   const [hasShared, setHasShared] = useState(false);
@@ -129,53 +170,72 @@ export default function Dashboard() {
     }
   }, [profile?.uid, profile?.fullName, profile?.phone]);
 
+  /** Saves an anonymous report for the admin and tries to e-mail it (best effort). */
+  const saveMaintenanceReport = async (message: string) => {
+    const ref = doc(collection(db, 'maintenance_reports'));
+    await setDoc(ref, { id: ref.id, message, status: 'pending', created_at: new Date().toISOString(), read: false });
+    fetch('/api/send-maintenance-report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message }),
+    }).catch(err => console.warn('E-mail do relato não enviado:', err));
+  };
+
   const handleSendMaintenanceReport = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!maintenanceReportMessage.trim()) return;
 
     setIsSubmittingReport(true);
-    const messageToSend = maintenanceReportMessage;
-    
     try {
-      const reportId = doc(collection(db, 'maintenance_reports')).id;
-      await setDoc(doc(db, 'maintenance_reports', reportId), {
-        id: reportId,
-        message: messageToSend,
-        status: 'pending',
-        created_at: new Date().toISOString(),
-        read: false
-      });
-      
-      // Trigger email notification via backend
-      try {
-        // Use the simplified /api route which is redirected to Netlify Functions or handled by local server
-        const endpoint = '/api/send-maintenance-report';
-
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: messageToSend })
-        });
-        
-        if (!response.ok) {
-          const errData = await response.json();
-          console.error('Erro no servidor ao enviar e-mail:', errData);
-        } else {
-          console.log('E-mail enviado com sucesso!');
-        }
-      } catch (e) {
-        console.error('Falha ao acionar notificação por e-mail:', e);
-      }
-
+      await saveMaintenanceReport(maintenanceReportMessage);
       setMaintenanceReportMessage('');
       showAlert("Sucesso", "Sua notificação anônima foi enviada ao administrador. Obrigado!", 'success');
     } catch (error) {
       console.error('Error sending maintenance report:', error);
-      handleFirestoreError(error, OperationType.CREATE, 'maintenance_reports');
-      showAlert("Erro", "Não foi possível enviar a notificação.", 'error');
+      showAlert("Erro", permissionHint(error), 'error');
     } finally {
       setIsSubmittingReport(false);
     }
+  };
+
+  /** One-tap report that goes to the admin and to every member, without the reporter's name. */
+  const handleQuickReport = (kind: 'lights' | 'maintenance') => {
+    const label = kind === 'lights' ? 'Lâmpada queimada' : 'Quadra sem manutenção';
+    const court = courtName(reportCourt);
+    if (activeNotices.some(n => n.kind === kind && n.courtId === reportCourt)) {
+      showAlert("Já avisado", `Os sócios já foram avisados sobre isso na ${court}.`, "info");
+      return;
+    }
+    showConfirm(
+      "Avisar Todos os Sócios",
+      `${label} na ${court}. O administrador e todos os sócios serão avisados, sem o seu nome.`,
+      async () => {
+        setIsSubmittingReport(true);
+        try {
+          await saveMaintenanceReport(`${label} — ${court}`);
+          // The id says what happened (court + day/hour), so repeated reports collapse into one.
+          const result = await publishNotice({
+            id: `${kind}_${reportCourt}_${format(new Date(), kind === 'lights' ? 'yyyy-MM-dd' : 'yyyy-MM-dd-HH')}`,
+            kind,
+            courtId: reportCourt,
+            expiresAt: addHours(new Date(), kind === 'lights' ? 7 * 24 : 12).toISOString(),
+          });
+          if (result === 'blocked') {
+            showAlert("Avisado em Parte", "O administrador recebeu, mas o aviso para todos ainda está bloqueado. Publique as regras novas no Firebase.", "warning");
+          } else {
+            showAlert("Sucesso", "Aviso enviado para todos os sócios. Obrigado!", "success");
+          }
+        } catch (error) {
+          console.error('Error sending quick report:', error);
+          showAlert("Erro", permissionHint(error), 'error');
+        } finally {
+          setIsSubmittingReport(false);
+        }
+      },
+      undefined,
+      "Avisar Todos",
+      "Voltar"
+    );
   };
 
   const handleUpdateProfile = async (e: React.FormEvent) => {
@@ -450,130 +510,103 @@ ${window.location.origin}`;
   const startOfCurrentWeek = useMemo(() => startOfWeek(currentDate, { weekStartsOn: 0 }), [currentDate]); // Sunday
   const weekDays = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(startOfCurrentWeek, i)), [startOfCurrentWeek]);
 
-  const isFetchingRef = useRef(false);
-  const lastFetchTimeRef = useRef(0);
   const swipeTouchStartRef = useRef<{ x: number; y: number } | null>(null);
   const dayTabsRef = useRef<HTMLDivElement>(null);
 
-  const fetchInitialData = useCallback(async (force = false) => {
-    if (!profile || (isFetchingRef.current && !force)) return;
-    
-    const now = Date.now();
-    if (!force && now - lastFetchTimeRef.current < 2000) return;
-    
-    isFetchingRef.current = true;
-    lastFetchTimeRef.current = now;
-    if (force) setIsSyncing(true);
+  // The agenda needs a few weeks around today plus the weekly lessons. Reading
+  // the whole booking history on every open is what made the app slow and burned
+  // the free Firestore quota. The window only grows, 4 weeks at a time, when
+  // someone browses far away from the current week.
+  const bookingsRange = useMemo(() => {
+    const thisWeek = startOfWeek(new Date(), { weekStartsOn: 0 });
+    const weeksAway = differenceInCalendarWeeks(startOfCurrentWeek, thisWeek, { weekStartsOn: 0 });
+    const back = Math.ceil(Math.max(0, -weeksAway - 2) / 4) * 28;
+    const ahead = Math.ceil(Math.max(0, weeksAway - 3) / 4) * 28;
+    return `${format(addDays(thisWeek, -14 - back), 'yyyy-MM-dd')} ${format(addDays(thisWeek, 30 + ahead), 'yyyy-MM-dd')}`;
+  }, [startOfCurrentWeek]);
 
-    try {
-      const [usersSnap, champSnap, matchSnap, allRegsSnap, settingsSnap] = await Promise.all([
-        getDocs(query(collection(db, 'users'), orderBy('fullName'))),
-        getDocs(query(collection(db, 'championships'), where('status', '!=', 'finished'))),
-        getDocs(collection(db, 'championship_matches')),
-        getDocs(collection(db, 'championship_registrations')),
-        getDoc(doc(db, 'settings', 'club_profile'))
-      ]);
+  const datedQuery = () => {
+    const [from, to] = bookingsRange.split(' ');
+    return query(collection(db, 'bookings'), where('date', '>=', from), where('date', '<=', to));
+  };
+  const fixedQuery = () => query(collection(db, 'bookings'), where('isFixed', '==', true));
+  const applyDated = (snap: QuerySnapshot) =>
+    setBookings(snap.docs.map(d => d.data() as Booking).filter(b => b.status === 'confirmed' && !b.isFixed));
+  const applyFixed = (snap: QuerySnapshot) =>
+    setFixedBookings(snap.docs.map(d => d.data() as Booking).filter(b => b.status === 'confirmed'));
 
-      setUsers(usersSnap.docs.map(d => d.data() as UserProfile));
-      setChampionships(champSnap.docs.map(d => d.data() as Championship));
-      setChampionshipMatches(matchSnap.docs.map(d => d.data() as ChampionshipMatch));
-      setAllRegistrations(allRegsSnap.docs.map(d => d.data() as ChampionshipRegistration));
+  const onLoadError = (what: string) => (error: any) => {
+    console.error(`Error loading ${what}:`, error);
+    setFirestoreError(`Erro no banco de dados: ${error?.message || 'Erro desconhecido'}`);
+  };
 
-      const myRegs = allRegsSnap.docs
-        .map(d => d.data() as ChampionshipRegistration)
-        .filter(r => r.userId1 === profile.uid || r.userId2 === profile.uid);
-      setMyRegistrations(myRegs);
-      
+  /** Live query that only counts once the server has answered: an empty or partial
+   *  local answer means "still loading", never "these courts are free". */
+  const listenBookings = (q: ReturnType<typeof datedQuery>, apply: (snap: QuerySnapshot) => void) => {
+    let synced = false;
+    return onSnapshot(q, { includeMetadataChanges: true }, snap => {
+      synced ||= !snap.metadata.fromCache;
+      setOffline(!synced && (snap.empty || !navigator.onLine));
+      if (!synced) return;
       setFirestoreError(null);
-    } catch (error: any) {
-      console.error('Error fetching initial data:', error);
-      setFirestoreError(`Erro no banco de dados: ${error.message || 'Erro desconhecido'}`);
-    } finally {
-      isFetchingRef.current = false;
-      if (force) setIsSyncing(false);
-    }
-  }, [profile?.uid]);
-
-  const forceSync = async () => {
-    await Promise.all([
-      fetchInitialData(true),
-      fetchBookings()
-    ]);
-    showAlert("Sincronizado", "Os dados foram atualizados com sucesso!", "success");
+      apply(snap);
+    }, onLoadError('bookings'));
   };
 
   useEffect(() => {
     if (!profile?.uid) return;
-
-    fetchInitialData();
-
-    const unsubUsers = onSnapshot(collection(db, 'users'), (snap) => {
-      setUsers(snap.docs.map(d => d.data() as UserProfile));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'users'));
-    const unsubChamps = onSnapshot(collection(db, 'championships'), (snap) => {
-      setChampionships(snap.docs.map(d => d.data() as Championship).filter(c => c.status !== 'finished'));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'championships'));
-    const unsubMatches = onSnapshot(collection(db, 'championship_matches'), (snap) => {
-      setChampionshipMatches(snap.docs.map(d => d.data() as ChampionshipMatch));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'championship_matches'));
-    const unsubRegs = onSnapshot(collection(db, 'championship_registrations'), (snap) => {
-      const regs = snap.docs.map(d => d.data() as ChampionshipRegistration);
-      setAllRegistrations(regs);
-      setMyRegistrations(regs.filter(r => r.userId1 === profile.uid || r.userId2 === profile.uid));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'championship_registrations'));
-
-    return () => {
-      unsubUsers();
-      unsubChamps();
-      unsubMatches();
-      unsubRegs();
-    };
-  }, [profile?.uid, fetchInitialData]);
-
-  const fetchBookings = useCallback(async (snapshot?: any) => {
-    if (!profile) return;
-    
-    const startDateStr = format(addDays(startOfCurrentWeek, -14), 'yyyy-MM-dd');
-    const endDateStr = format(addDays(startOfCurrentWeek, 30), 'yyyy-MM-dd');
-
-    try {
-      let snap;
-      if (snapshot) {
-        snap = snapshot;
-      } else {
-        const q = query(collection(db, 'bookings'), where('status', '==', 'confirmed'));
-        snap = await getDocs(q);
-      }
-      
-      const all = snap.docs.map((d: any) => d.data() as Booking);
-      const confirmedOnly = all.filter((b: any) => b.status === 'confirmed');
-      setBookings(confirmedOnly.filter((b: any) => !b.isFixed && b.date && b.date >= startDateStr && b.date <= endDateStr));
-      setFixedBookings(confirmedOnly.filter((b: any) => b.isFixed));
-      setFirestoreError(null);
-    } catch (error: any) {
-      console.error('Error fetching bookings:', error);
-      handleFirestoreError(error, OperationType.LIST, 'bookings');
-      setFirestoreError(`Erro no banco de dados: ${error.message}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [profile?.uid, startOfCurrentWeek]);
+    return listenBookings(datedQuery(), snap => { applyDated(snap); setLoadedRange(bookingsRange); });
+  }, [profile?.uid, bookingsRange, reloadKey]);
 
   useEffect(() => {
     if (!profile?.uid) return;
-    fetchBookings();
+    return listenBookings(fixedQuery(), snap => { applyFixed(snap); setFixedReady(true); });
+  }, [profile?.uid, reloadKey]);
 
-    const unsubBookings = onSnapshot(query(collection(db, 'bookings'), where('status', '==', 'confirmed')), (snap) => {
-      fetchBookings(snap);
-    }, (error) => {
-      console.error('Error in bookings snapshot:', error);
-      handleFirestoreError(error, OperationType.LIST, 'bookings');
-    });
+  const bookingsReady = fixedReady && loadedRange === bookingsRange;
 
-    return () => {
-      unsubBookings();
-    };
-  }, [profile?.uid, fetchBookings]);
+  useEffect(() => {
+    if (!profile?.uid) return;
+    return onSnapshot(collection(db, 'users'), snap => {
+      setUsers(snap.docs.map(d => d.data() as UserProfile).sort((a, b) => (a.fullName || '').localeCompare(b.fullName || '')));
+    }, onLoadError('users'));
+  }, [profile?.uid, reloadKey]);
+
+  // Championship data is only read once that tab is opened.
+  const [championshipsOpened, setChampionshipsOpened] = useState(false);
+  useEffect(() => { if (activeTab === 'championships') setChampionshipsOpened(true); }, [activeTab]);
+  useEffect(() => {
+    if (!profile?.uid || !championshipsOpened) return;
+    const unsubs = [
+      onSnapshot(collection(db, 'championships'), snap => {
+        setChampionships(snap.docs.map(d => d.data() as Championship).filter(c => c.status !== 'finished'));
+      }, onLoadError('championships')),
+      onSnapshot(collection(db, 'championship_matches'), snap => {
+        setChampionshipMatches(snap.docs.map(d => d.data() as ChampionshipMatch));
+      }, onLoadError('championship_matches')),
+      onSnapshot(collection(db, 'championship_registrations'), snap => {
+        const regs = snap.docs.map(d => d.data() as ChampionshipRegistration);
+        setAllRegistrations(regs);
+        setMyRegistrations(regs.filter(r => r.userId1 === profile.uid || r.userId2 === profile.uid));
+      }, onLoadError('championship_registrations')),
+    ];
+    return () => unsubs.forEach(unsub => unsub());
+  }, [profile?.uid, championshipsOpened, reloadKey]);
+
+  const forceSync = async () => {
+    setIsSyncing(true);
+    try {
+      const [dated, fixed] = await Promise.all([getDocsFromServer(datedQuery()), getDocsFromServer(fixedQuery())]);
+      applyDated(dated);
+      applyFixed(fixed);
+      showAlert("Sincronizado", "Os dados foram atualizados com sucesso!", "success");
+    } catch (error) {
+      console.error('Error syncing:', error);
+      showAlert("Não sincronizou", "Não foi possível atualizar agora. Verifique a internet e tente de novo.", "error");
+    } finally {
+      setIsSyncing(false);
+    }
+  };
 
   useEffect(() => {
     if (!profile?.uid) return;
@@ -600,50 +633,65 @@ ${window.location.origin}`;
     setUserTotalBookings(weekBookings.length);
   }, [profile?.uid, profile?.fullName, bookings, selectedDate]);
 
+  // Notices to every member still in force: released slots, plus empty courts,
+  // burnt lamps and unlevelled courts.
   useEffect(() => {
     if (!profile?.uid) return;
+    const listen = (source: string, apply: (docs: any[]) => void) => onSnapshot(
+      query(collection(db, source), where('expiresAt', '>', new Date().toISOString()), orderBy('expiresAt', 'desc'), limit(10)),
+      snap => apply(snap.docs.map(d => ({ ...d.data(), id: d.id }))),
+      error => console.warn(`${source} snapshot error:`, error),
+    );
+    const unsubReleased = listen('slot_notifications', docs => setReleasedNotices(docs.map(d => ({ ...d, kind: 'released' }))));
+    const unsubClub = listen('club_notices', setClubNotices);
+    const tick = setInterval(() => setClock(Date.now()), 60_000);
+    void refreshPush();
+    return () => { unsubReleased(); unsubClub(); clearInterval(tick); };
+  }, [profile?.uid]);
 
-    const fetchNotifications = async () => {
-      try {
-        const q = query(collection(db, 'slot_notifications'), orderBy('created_at', 'desc'), limit(3));
-        const snap = await getDocs(q);
-        
-        const now = new Date();
-        const valid = snap.docs.map(d => d.data() as any).filter((n: any) => {
-          if (dismissedNotifications.includes(n.id)) return false;
-          if (!n.expiresAt) return true;
-          return new Date(n.expiresAt) > now;
-        });
-        setNotifications(valid);
-      } catch (error) {
-        console.warn('Notifications error:', error);
-      }
-    };
-    fetchNotifications();
+  const activeNotices = useMemo(() => {
+    const nowIso = new Date(clock).toISOString();
+    return [...releasedNotices, ...clubNotices]
+      .filter(n => n.expiresAt > nowIso)
+      // A released slot stops being news once someone takes it or it starts.
+      .filter(n => n.kind !== 'released' || (
+        new Date(`${n.date}T${n.startTime}:00`).getTime() > clock &&
+        !bookings.some(b => b.date === n.date && b.startTime === n.startTime && b.courtId === n.courtId)
+      ))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }, [releasedNotices, clubNotices, bookings, clock]);
 
-    const unsubNotif = onSnapshot(collection(db, 'slot_notifications'), (snap) => {
-      fetchNotifications();
-      
-      snap.docChanges().forEach((change) => {
-        if (change.type === 'added' && Notification.permission === 'granted') {
-          const n = change.doc.data() as any;
-          const courtName = n.courtId === 'court1' ? 'Quadra 1' : 'Quadra 2';
-          const dateStr = fmtDate(n.date, 'dd/MM', undefined, '??');
-          
-          new Notification('Vaga Liberada! 🎾', {
-            body: `${courtName} • ${dateStr} às ${n.startTime}. Toque para ver no app!`,
-            icon: '/pwa-192x192.png'
-          });
-        }
-      });
-    }, (error) => {
-      console.warn('Notifications snapshot error:', error);
+  const dismissNotice = (id: string) => setDismissedNotices(prev => {
+    const next = [...prev, id].slice(-50);
+    try { localStorage.setItem(DISMISSED_KEY, JSON.stringify(next)); } catch { /* só não lembra na próxima vez */ }
+    return next;
+  });
+
+  const resolveNotice = async (notice: ClubNotice) => {
+    try {
+      await deleteDoc(doc(db, 'club_notices', notice.id));
+    } catch (err) {
+      console.error('Error resolving notice:', err);
+      showAlert("Erro", permissionHint(err), "error");
+    }
+  };
+
+  /** Adds the "court released" notice to a batch. Returns its id so the push can
+   *  go out after the commit, or null when the slot already started. */
+  const addReleaseNotice = (batch: WriteBatch, booking: Booking, dateStr: string): string | null => {
+    if (new Date(`${dateStr}T${booking.startTime}:00`) <= new Date()) return null;
+    const ref = doc(collection(db, 'slot_notifications'));
+    batch.set(ref, {
+      id: ref.id,
+      userId: profile?.uid,
+      courtId: booking.courtId,
+      date: dateStr,
+      startTime: booking.startTime,
+      created_at: new Date().toISOString(),
+      expiresAt: addHours(new Date(), 2).toISOString(),
     });
-
-    return () => {
-      unsubNotif();
-    };
-  }, [profile?.uid, dismissedNotifications]);
+    return ref.id;
+  };
 
   // Dirty-court warnings targeting the logged-in user, still unseen.
   useEffect(() => {
@@ -658,7 +706,7 @@ ${window.location.origin}`;
   }, [profile?.uid]);
 
   const handleBooking = async (date: Date, startTime: string, courtId: 'court1' | 'court2', type: 'single' | 'double') => {
-    if (!profile) return;
+    if (!profile || !bookingsReady) return;
 
     if (profile.penaltyUntil && new Date(profile.penaltyUntil) > new Date()) {
       showAlert("Agendamento Bloqueado", `Você está bloqueado de agendar até ${format(new Date(profile.penaltyUntil), 'dd/MM/yyyy HH:mm')}`, 'error');
@@ -1087,19 +1135,35 @@ ${window.location.origin}`;
           
           // 2. Se não for aula fixa, cancelamos o agendamento atual para liberar a vaga
           if (!booking.isFixed) {
-            await updateDoc(doc(db, 'bookings', booking.id), { 
-              status: 'no-show', 
-              updated_at: new Date().toISOString() 
-            });
-            
-            showAlert("Sucesso", "Quadra reportada! O agendamento foi cancelado e a vaga agora está LIVRE para uso.", "success");
+            try {
+              await updateDoc(doc(db, 'bookings', booking.id), { 
+                status: 'no-show', 
+                updated_at: new Date().toISOString() 
+              });
+            } catch (err) {
+              console.error('Error freeing the empty court:', err);
+              showAlert("Quadra Não Liberada", `O administrador foi avisado, mas a quadra continua ocupada na agenda. ${permissionHint(err)}`, "warning");
+              return;
+            }
+
+            // 3. Avisa todos os sócios que a quadra está livre, se ainda sobrar horário.
+            const slotEnd = new Date(`${booking.date}T${booking.endTime}:00`);
+            const notified = slotEnd > new Date() && await publishNotice({
+              id: `empty_${booking.id}`,
+              kind: 'empty',
+              courtId: booking.courtId as CourtId,
+              date: booking.date,
+              startTime: booking.startTime,
+              endTime: booking.endTime,
+              expiresAt: slotEnd.toISOString(),
+            }) !== 'blocked';
+            showAlert("Sucesso", `Quadra reportada! O agendamento foi cancelado e a vaga agora está LIVRE para uso.${notified ? ' Os sócios foram avisados.' : ''}`, "success");
           } else {
             showAlert("Reportado", "O administrador foi notificado sobre a aula fixa vazia. Punições serão aplicadas se confirmado.", "success");
           }
         } catch (err: any) {
           console.error('Error reporting empty court:', err);
-          handleFirestoreError(err, OperationType.WRITE, 'admin_alerts');
-          showAlert("Erro ao Reportar", err.message || "Não foi possível processar o reporte.", "error");
+          showAlert("Erro ao Reportar", permissionHint(err), "error");
         } finally {
           setIsBookingLoading(false);
         }
@@ -1112,12 +1176,12 @@ ${window.location.origin}`;
   // Any member can flag that the court was left dirty after a match. The
   // players involved get a warning delivered on their next booking, and the
   // board sees it in Admin → Penalidades (for possible punição).
-  const handleReportDirtyCourt = (booking: Booking) => {
+  const handleReportDirtyCourt = (booking: Booking, slotDate: string) => {
     if (!profile) return;
     const accusedLabel = booking.userName + (booking.opponentName ? ` / ${booking.opponentName}` : '');
     showConfirm(
       "Acusar Quadra Suja",
-      `Confirma que ${accusedLabel} deixou a quadra suja (sem varrer/arrastar o saibro)? Os envolvidos serão avisados no próximo agendamento deles, e a diretoria será notificada.`,
+      `Confirma que ${accusedLabel} deixou a quadra suja (sem varrer/arrastar o saibro)? Os envolvidos serão avisados no próximo agendamento deles, a diretoria será notificada e os sócios recebem um aviso de quadra sem manutenção, sem nomes.`,
       async () => {
         try {
           setIsBookingLoading(true);
@@ -1165,14 +1229,18 @@ ${window.location.origin}`;
           });
 
           await batch.commit();
+          void publishNotice({
+            id: `maintenance_${booking.id}_${slotDate}`,
+            kind: 'maintenance',
+            courtId: booking.courtId as CourtId,
+            date: slotDate,
+            startTime: booking.startTime,
+            expiresAt: addHours(new Date(), 12).toISOString(),
+          });
           showAlert("Sucesso", "Acusação registrada. Os envolvidos serão avisados no próximo agendamento deles.", "success");
         } catch (err: any) {
           console.error('Error reporting dirty court:', err);
-          const code = err?.code || '';
-          const msg = code === 'permission-denied'
-            ? 'Permissão negada pelo Firestore. Confirme que as regras foram publicadas.'
-            : (err?.message || String(err));
-          showAlert("Erro ao Reportar", msg, "error");
+          showAlert("Erro ao Reportar", permissionHint(err), "error");
         } finally {
           setIsBookingLoading(false);
         }
@@ -1210,7 +1278,7 @@ ${window.location.origin}`;
       showAlert("Sucesso", "Manutenção confirmada! Obrigado por cuidar das nossas quadras. 🎾", "success");
     } catch (err: any) {
       console.error('Error confirming maintenance:', err);
-      handleFirestoreError(err, OperationType.UPDATE, `bookings/${booking.id}`);
+      showAlert("Erro", permissionHint(err), "error");
     } finally {
       setIsBookingLoading(false);
     }
@@ -1273,7 +1341,9 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
 
     const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(shareMessage)}`;
 
-    const performCancellation = async (mode: 'permanent' | 'today' = 'permanent') => {
+    // 'today' frees only targetDate; 'permanent' deletes the whole weekly lesson,
+    // so it must always be an explicit choice of a professor or admin.
+    const performCancellation = async (mode: 'permanent' | 'today') => {
       try {
         const batch = writeBatch(db);
         
@@ -1323,46 +1393,20 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
             }
           }
 
-          // Notificação de vaga liberada
-          const expiresAt = new Date();
-          expiresAt.setHours(expiresAt.getHours() + 2);
-
-          const newNotifRef = doc(collection(db, 'slot_notifications'));
-          batch.set(newNotifRef, {
-            id: newNotifRef.id,
-            userId: profile?.uid,
-            courtId: booking.courtId,
-            date: booking.date,
-            startTime: booking.startTime,
-            created_at: new Date().toISOString(),
-            expiresAt: expiresAt.toISOString()
-          });
         }
 
+        const noticeId = addReleaseNotice(batch, booking, booking.isFixed ? format(targetDate, 'yyyy-MM-dd') : booking.date);
         await batch.commit();
-        
+        if (noticeId) void pushNotice('slot_notifications', noticeId);
+
         showAlert("Sucesso", booking.isFixed && mode === 'permanent' ? "Aula fixa removida permanentemente." :
                  booking.isFixed && mode === 'today' ? `Quadra liberada para ${fmtDate(targetDate, "EEEE (dd/MM)", { locale: ptBR })}.` :
                  "Agendamento cancelado com sucesso.", 'success');
-        fetchBookings();
       } catch (err) {
         console.error('Erro no cancelamento:', err);
-        handleFirestoreError(err, OperationType.WRITE, `bookings/${booking.id}`);
-        showAlert("Erro", "Não foi possível cancelar o agendamento.", "error");
+        showAlert("Erro ao Cancelar", permissionHint(err), "error");
       }
     };
-
-    if (isLate && profile?.role !== 'admin') {
-      showConfirm(
-        "Aviso de Crédito",
-        "Você irá perder um crédito. Deseja cancelar mesmo assim? (Cancelamento sem perda do crédito até 12 horas antes, após isso o crédito não é devolvido)",
-        performCancellation,
-        undefined,
-        "Sim, cancelar",
-        "Manter horário"
-      );
-      return;
-    }
 
     if (booking.isFixed && (profile?.role === 'admin' || profile?.role === 'professor')) {
       const targetDateLabel = fmtDate(targetDate, "EEEE (dd/MM)", { locale: ptBR });
@@ -1381,10 +1425,22 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
       return;
     }
 
+    if (isLate && profile?.role !== 'admin') {
+      showConfirm(
+        "Aviso de Crédito",
+        "Você irá perder um crédito. Deseja cancelar mesmo assim? (Cancelamento sem perda do crédito até 12 horas antes, após isso o crédito não é devolvido)",
+        () => performCancellation(booking.isFixed ? 'today' : 'permanent'),
+        undefined,
+        "Sim, cancelar",
+        "Manter horário"
+      );
+      return;
+    }
+
     if (profile?.role === 'admin' || profile?.role === 'professor') {
       showConfirm(
         "Confirmar Cancelamento",
-        booking.isFixed ? "Deseja remover esta aula fixa permanentemente?" : "Deseja cancelar este agendamento? Os créditos serão devolvidos aos jogadores.",
+        "Deseja cancelar este agendamento? Os créditos serão devolvidos aos jogadores.",
         () => performCancellation('permanent'),
         undefined,
         "Confirmar",
@@ -1396,7 +1452,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
     showConfirm(
       "Liberar Vaga",
       "Para cancelar e liberar esta vaga, você deve primeiro compartilhar o aviso no WhatsApp do grupo para que outros sócios saibam da disponibilidade imediata.",
-      performCancellation,
+      () => performCancellation(booking.isFixed ? 'today' : 'permanent'),
       undefined,
       "Confirmar Cancelamento",
       "Voltar",
@@ -1449,18 +1505,18 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
       `A quadra ficará livre para outros sócios agendarem em ${dateLabel}. O horário fixo continua normalmente nas semanas seguintes. Deseja continuar?`,
       async () => {
         try {
-          await updateDoc(doc(db, 'bookings', booking.id), {
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'bookings', booking.id), {
             exceptDates: [...(booking.exceptDates || []), dateStr],
             updated_at: new Date().toISOString(),
           });
-          showAlert("Sucesso", `Quadra liberada para ${dateLabel}.`, "success");
-          fetchBookings();
+          const noticeId = addReleaseNotice(batch, booking, dateStr);
+          await batch.commit();
+          if (noticeId) void pushNotice('slot_notifications', noticeId);
+          showAlert("Sucesso", `Quadra liberada para ${dateLabel}. Os sócios foram avisados.`, "success");
         } catch (err: any) {
           console.error('Erro ao liberar aula:', err);
-          const msg = err?.code === 'permission-denied'
-            ? 'Permissão negada pelo Firestore. Confirme que as regras foram publicadas.'
-            : (err?.message || String(err));
-          showAlert("Erro", msg, "error");
+          showAlert("Erro", permissionHint(err), "error");
         }
       },
       undefined,
@@ -1625,7 +1681,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
             )}
             {canReportDirty && !isMyBooking && (
               <button
-                onClick={() => handleReportDirtyCourt(slotBooking)}
+                onClick={() => handleReportDirtyCourt(slotBooking, dateStr)}
                 className="text-[10px] text-red-600 hover:text-red-800 font-medium bg-red-50 px-2 py-1 rounded-md border border-red-200"
                 title="Reportar que a quadra foi deixada suja (até 24h após o jogo)"
               >
@@ -1866,7 +1922,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
             <span>Perfil</span>
           </button>
           <button
-            onClick={() => { logout(); navigate('/login'); }}
+            onClick={() => logout().then(() => { navigate('/login'); window.location.reload(); })}
             className="w-full flex flex-col items-center gap-1 py-2.5 rounded-xl text-[10px] font-bold transition-all text-center text-zinc-400 hover:bg-red-500/20 hover:text-red-400"
           >
             <LogOut className="w-5 h-5" />
@@ -1876,7 +1932,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
       </aside>
 
       {/* ── Main content area (offset by sidebar on md+) ── */}
-      <div className="flex-1 flex flex-col min-h-screen md:ml-[84px]">
+      <div className="flex-1 min-w-0 flex flex-col min-h-screen md:ml-[84px]">
       <header className="bg-white shadow-sm sticky top-0 z-10" style={{ paddingTop: 'env(safe-area-inset-top)' }}>
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex items-center gap-3">
           <button
@@ -1929,8 +1985,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
               <button 
                 onClick={() => {
                   setFirestoreError(null);
-                  fetchInitialData();
-                  fetchBookings();
+                  setReloadKey(k => k + 1);
                 }}
                 className="px-3 py-1 bg-amber-200 hover:bg-amber-300 rounded-full transition-colors whitespace-nowrap"
               >
@@ -1941,53 +1996,20 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
         )}
       </header>
 
-      <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+      <main className="w-full max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         
-        <AnimatePresence>
-          {notifications.length > 0 && (
-            <motion.div 
-              initial={{ opacity: 0, y: -20 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -20 }}
-              className="mb-6 space-y-2"
-            >
-              {notifications.map(n => (
-                <div key={n.id} className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex justify-between items-center shadow-sm">
-                  <div className="flex gap-3 items-center">
-                    <div className="w-10 h-10 bg-amber-100 rounded-full flex items-center justify-center shrink-0">
-                      <BellRing className="w-5 h-5 text-amber-600 animate-bounce" />
-                    </div>
-                    <div>
-                      <p className="text-sm font-black text-amber-900 uppercase tracking-tight">Vaga Liberada! 🎾</p>
-                      <p className="text-xs text-amber-700">
-                        {n.courtId === 'court1' ? 'Quadra 1' : 'Quadra 2'} • {fmtDate(n.date, 'dd/MM', undefined, '??')} às {n.startTime}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex gap-2">
-                    <button 
-                      onClick={() => {
-                        const date = parseISO(n.date);
-                        setSelectedDate(date);
-                        setCurrentDate(date);
-                        setActiveTab('calendar');
-                      }}
-                      className="px-3 py-1.5 bg-amber-600 text-white text-[10px] font-black rounded-lg uppercase hover:bg-amber-700 transition-colors"
-                    >
-                      Ver Agora
-                    </button>
-                    <button 
-                      onClick={() => setDismissedNotifications(prev => [...prev, n.id])}
-                      className="p-1.5 text-amber-400 hover:text-amber-600"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {activeTab !== 'profile' && <PushOptIn variant="card" />}
+        <NoticeList
+          notices={activeNotices.filter(n => !dismissedNotices.includes(n.id)).slice(0, 4)}
+          onDismiss={dismissNotice}
+          onOpenDate={dateStr => {
+            const date = parseISO(dateStr);
+            setSelectedDate(date);
+            setCurrentDate(date);
+            setActiveTab('calendar');
+          }}
+          onResolve={profile?.role === 'admin' ? resolveNotice : undefined}
+        />
 
         <AnimatePresence>
           {dirtyCourtWarnings.length > 0 && (
@@ -2041,7 +2063,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                 {(profile?.role === 'admin' || profile?.role === 'professor') ? 'Agendamentos ilimitados para administradores e professores' : `Você já realizou ${currentWeekBookingsCount} jogos nesta semana`}
               </p>
             </div>
-            <div className="w-16 h-16 bg-white/20 rounded-2xl flex items-center justify-center relative z-10 backdrop-blur-sm">
+            <div className="w-16 h-16 shrink-0 bg-white/20 rounded-2xl flex items-center justify-center relative z-10 backdrop-blur-sm">
               <Trophy className="w-8 h-8 text-white" />
             </div>
             {/* Decorative circles */}
@@ -2095,6 +2117,11 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                   onClick={() => {
                     setEditingBooking(null);
                     setIsRescheduling(false);
+                    // Otherwise the next new booking would start with this lesson's data.
+                    setPartnerId('');
+                    setOpponentName('');
+                    setObservation('');
+                    setIsRanking(false);
                   }}
                   className="px-4 py-2 bg-white border border-amber-200 text-amber-700 text-xs font-bold rounded-xl hover:bg-amber-100 transition-colors"
                 >
@@ -2198,13 +2225,13 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                         key={day.toISOString()}
                         onClick={() => setSelectedDate(day)}
                         className={clsx(
-                          "flex flex-col items-center min-w-[40px] py-2 px-1 rounded-2xl transition-all shrink-0",
+                          "flex flex-col items-center flex-1 min-w-[36px] sm:flex-none sm:min-w-[64px] py-2 px-0.5 rounded-2xl transition-all",
                           isSelected
                             ? "bg-emerald-600 text-white shadow-md"
                             : "bg-white text-zinc-500 hover:bg-emerald-50 hover:text-emerald-700"
                         )}
                       >
-                        <span className="text-[9px] font-black uppercase tracking-widest">{format(day, 'EEE', { locale: ptBR })}</span>
+                        <span className="text-[9px] font-black uppercase tracking-widest">{format(day, 'EEE', { locale: ptBR }).slice(0, 3)}</span>
                         <span className={clsx("text-xl font-black mt-0.5", isSelected ? "text-white" : "text-zinc-800")}>{format(day, 'dd')}</span>
                         <span className={clsx("w-1.5 h-1.5 rounded-full mt-1", isToday ? (isSelected ? "bg-white/70" : "bg-emerald-500") : "bg-transparent")} />
                       </button>
@@ -2236,7 +2263,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                     if (!weekDays.some(d => isSameDay(d, next))) setCurrentDate(next);
                   }}
                 >
-                  {getAvailableSlots(selectedDate).length === 0 ? (
+                  {!bookingsReady ? <AgendaSkeleton offline={offline} /> : getAvailableSlots(selectedDate).length === 0 ? (
                     <div className="bg-white rounded-2xl border border-zinc-100 p-8 text-center text-zinc-400">
                       <CalendarDays className="w-8 h-8 mx-auto mb-2 opacity-30" />
                       <p className="font-bold text-sm">Sem horários disponíveis</p>
@@ -2263,6 +2290,8 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                   })}
                 </div>
               </>
+            ) : !bookingsReady ? (
+              <AgendaSkeleton offline={offline} />
             ) : calendarView === 'week' ? (
               <div className="overflow-x-auto bg-white rounded-2xl border border-zinc-100 shadow-sm">
                 <table className="w-full min-w-[800px] border-collapse">
@@ -2486,15 +2515,6 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                         {booking.type === 'lesson' ? 'Aula' : booking.type === 'double' ? 'Duplas' : 'Simples'}
                       </p>
                       <div className="flex flex-col sm:flex-row gap-2">
-                        {booking.isFixed && (profile?.role === 'admin' || profile?.role === 'professor') && (
-                          <button
-                            onClick={() => handleReleaseFixedLesson(booking)}
-                            className="flex-1 py-2 px-4 rounded-xl bg-amber-50 text-amber-700 text-xs font-bold hover:bg-amber-100 transition-colors flex items-center justify-center gap-2"
-                          >
-                            <CalendarOff className="w-3 h-3" />
-                            Liberar
-                          </button>
-                        )}
                         <button
                           onClick={() => handleCancelBooking(booking, booking.isFixed ? nextFixedOccurrence(booking) : undefined)}
                           className="flex-1 py-2 px-4 rounded-xl bg-red-50 text-red-600 text-xs font-bold hover:bg-red-100 transition-colors flex items-center justify-center gap-2"
@@ -2599,7 +2619,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
             </div>
 
             <div className="space-y-8">
-              {freeSlotsByDay.map(({ day, slots }) => (
+              {!bookingsReady ? <AgendaSkeleton offline={offline} /> : freeSlotsByDay.map(({ day, slots }) => (
                 <div key={day.toISOString()} className="bg-white rounded-3xl shadow-sm border border-zinc-200 overflow-hidden">
                   <div className="p-6 border-b border-zinc-100 bg-zinc-50/50 flex justify-between items-center">
                     <h3 className="font-black text-zinc-900 uppercase tracking-tight">
@@ -2726,6 +2746,8 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
               <h2 className="text-2xl font-black uppercase tracking-tight">Meu Perfil</h2>
               <p className="text-emerald-100 mt-1 font-medium">Gerencie suas informações pessoais.</p>
             </div>
+
+            <PushOptIn variant="settings" />
 
             <div className="bg-white rounded-3xl shadow-sm border border-zinc-200 overflow-hidden p-8">
               <div className="flex items-center gap-6 mb-8">
@@ -2886,13 +2908,47 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
               <p className="text-emerald-100 mt-1 font-medium">Ajude-nos a manter o clube impecável!</p>
             </div>
 
-            <div className="max-w-2xl mx-auto">
-              <div className="bg-white rounded-3xl shadow-sm border border-zinc-200 p-8">
+            <div className="max-w-2xl mx-auto space-y-6">
+              <div className="bg-white rounded-3xl shadow-sm border border-zinc-200 p-6 sm:p-8">
+                <h3 className="font-black text-zinc-900 uppercase tracking-tight">Avisar todos os sócios</h3>
+                <p className="text-sm text-zinc-500 mt-1 mb-4">Escolha a quadra e toque no problema. Seu nome não aparece.</p>
+                <div className="grid grid-cols-2 gap-2 mb-3">
+                  {(['court1', 'court2'] as const).map(court => (
+                    <button
+                      key={court}
+                      onClick={() => setReportCourt(court)}
+                      aria-pressed={reportCourt === court}
+                      className={clsx(
+                        "py-3 rounded-xl text-sm font-black border-2 transition-colors",
+                        reportCourt === court ? "bg-emerald-50 border-emerald-500 text-emerald-700" : "bg-white border-zinc-200 text-zinc-500"
+                      )}
+                    >
+                      {courtName(court)}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {([['lights', Lightbulb, 'Lâmpada queimada'], ['maintenance', Wrench, 'Quadra sem manutenção']] as const).map(([kind, Icon, label]) => (
+                    <button
+                      key={kind}
+                      onClick={() => handleQuickReport(kind)}
+                      disabled={isSubmittingReport}
+                      className="py-3 px-4 rounded-xl bg-amber-500 text-white text-sm font-bold hover:bg-amber-600 transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+                    >
+                      <Icon className="w-4 h-4" />
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="bg-white rounded-3xl shadow-sm border border-zinc-200 p-6 sm:p-8">
+                <h3 className="font-black text-zinc-900 uppercase tracking-tight mb-4">Outro problema (só o administrador vê)</h3>
                 <div className="flex gap-4 items-start mb-6 p-4 bg-amber-50 rounded-2xl border border-amber-100">
                   <Shield className="w-6 h-6 text-amber-600 shrink-0" />
                   <div className="text-sm text-amber-800">
                     <p className="font-bold">Privacidade Garantida</p>
-                    <p>Sua mensagem será enviada de forma **totalmente anônima**. O administrador não saberá quem enviou este alerta.</p>
+                    <p>Sua mensagem será enviada de forma <strong>totalmente anônima</strong>. O administrador não saberá quem enviou este alerta.</p>
                   </div>
                 </div>
 
@@ -2902,7 +2958,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                     <textarea
                       value={maintenanceReportMessage}
                       onChange={(e) => setMaintenanceReportMessage(e.target.value)}
-                      placeholder="Ex: Lâmpada da Quadra 1 queimada, banheiro sem papel, bomba d'água fazendo barulho..."
+                      placeholder="Ex: Banheiro sem papel, bomba d'água fazendo barulho..."
                       className="w-full h-40 p-4 rounded-xl border-zinc-200 focus:ring-emerald-500 focus:border-emerald-500 text-sm"
                       required
                     ></textarea>
@@ -3197,14 +3253,14 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                     return a.startTime.localeCompare(b.startTime);
                   }).map(booking => (
                     <div key={booking.id} className="p-6 hover:bg-zinc-50 transition-colors group">
-                      <div className="flex items-center justify-between mb-2">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-2">
                         <div className="flex items-center gap-2">
                           <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 text-[10px] font-black rounded-full uppercase tracking-wider">
                             {format(addDays(new Date(2024, 0, 7), booking.dayOfWeek || 0), 'EEEE', { locale: ptBR })}
                           </span>
                           <span className="text-sm font-black text-zinc-900">{booking.startTime}</span>
                         </div>
-                        <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <div className="flex gap-2">
                           <button
                             onClick={() => {
                               setEditingBooking(booking);
@@ -3226,15 +3282,16 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                           </button>
                           <button
                             onClick={() => handleReleaseFixedLesson(booking)}
-                            className="p-2 rounded-lg bg-amber-50 text-amber-700 hover:bg-amber-100 transition-colors"
-                            title="Liberar Próxima Aula (quadra livre só nesse dia)"
+                            className="flex-1 sm:flex-none px-3 py-2 rounded-lg bg-amber-50 text-amber-700 text-xs font-bold hover:bg-amber-100 transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+                            title="Quadra livre só na próxima aula; o horário fixo continua"
                           >
                             <CalendarOff className="w-4 h-4" />
+                            Liberar próxima aula
                           </button>
                           <button
                             onClick={() => handleCancelBooking(booking, nextFixedOccurrence(booking))}
                             className="p-2 rounded-lg bg-red-50 text-red-600 hover:bg-red-100 transition-colors"
-                            title="Excluir Permanentemente"
+                            title="Cancelar (só um dia ou para sempre)"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -3276,14 +3333,14 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                     return a.startTime.localeCompare(b.startTime);
                   }).map(booking => (
                     <div key={booking.id} className="p-6 hover:bg-zinc-50 transition-colors group">
-                      <div className="flex items-center justify-between mb-2">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-2">
                         <div className="flex items-center gap-2">
                           <span className="px-2 py-0.5 bg-zinc-100 text-zinc-600 text-[10px] font-black rounded-full uppercase tracking-wider">
                             {fmtDate(booking.date, 'dd/MM (EEE)', { locale: ptBR }, 'Desconhecido')}
                           </span>
                           <span className="text-sm font-black text-zinc-900">{booking.startTime}</span>
                         </div>
-                        <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <div className="flex gap-2">
                           <button
                             onClick={() => {
                               setEditingBooking(booking);
@@ -3347,9 +3404,12 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
               <div className="space-y-3">
                 {championships.map(champ => {
                   const myReg = myRegistrations.find(r => r.championshipId === champ.id);
-                  const isRegistrationOpen = isAfter(new Date(), parseISO(champ.registrationStartDate)) && isBefore(new Date(), parseISO(champ.registrationDeadline));
-                  const isDeadlinePast = isAfter(new Date(), parseISO(champ.registrationDeadline));
-                  const isNotStarted = isBefore(new Date(), parseISO(champ.registrationStartDate));
+                  // '' gives an invalid date (every comparison false); a missing one would crash the app.
+                  const opensAt = parseISO(champ.registrationStartDate || '');
+                  const closesAt = parseISO(champ.registrationDeadline || '');
+                  const isRegistrationOpen = isAfter(new Date(), opensAt) && isBefore(new Date(), closesAt);
+                  const isDeadlinePast = isAfter(new Date(), closesAt);
+                  const isNotStarted = isBefore(new Date(), opensAt);
                   const hasBracket = championshipMatches.some(m => m.championshipId === champ.id);
 
                   return (
@@ -3567,8 +3627,10 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
         type={modal.type}
         onConfirm={modal.onConfirm}
         onCancel={modal.onCancel}
+        onThird={modal.onThird}
         confirmText={modal.confirmText}
         cancelText={modal.cancelText}
+        thirdText={modal.thirdText}
         children={modal.children}
         confirmDisabled={modal.confirmDisabled}
       />
@@ -4045,8 +4107,10 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                 <button
                   onClick={() => {
                     setPendingBooking(null);
-                    setPartnerId('');
-                    setOpponentName('');
+                    // While rescheduling, closing this only means "let me pick another
+                    // time": the student's name has to survive until the new slot is saved.
+                    setPartnerId(editingBooking?.partnerId || '');
+                    setOpponentName(editingBooking?.opponentName || '');
                   }}
                   className="flex-1 py-2.5 px-4 rounded-xl border-2 border-zinc-200 text-zinc-500 font-bold hover:bg-zinc-100 transition-colors flex items-center justify-center gap-2 text-sm"
                   disabled={isBookingLoading}

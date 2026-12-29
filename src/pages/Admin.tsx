@@ -7,10 +7,8 @@ import { ptBR } from 'date-fns/locale';
 import { Shield, Users, Calendar as CalendarIcon, AlertTriangle, Download, Trophy, ArrowRight, ArrowLeft, Trash2, FileText, Bell, CheckCircle, Plus, X, ShieldAlert, AlertCircle, Settings, Search } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import Modal from '../components/Modal';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { app, auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, getDocs, query, where, orderBy, limit, getDoc, writeBatch } from 'firebase/firestore';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import { AdminAlert, MaintenanceReport } from '../types';
 import clsx from 'clsx';
 
@@ -73,9 +71,20 @@ function MemberPicker({ users, value, onChange, placeholder, excludeUid }: {
   );
 }
 
+// O gerador de PDF é maior que o resto do painel: só baixa quando alguém pede um.
+const loadPdfTools = async () => {
+  const [{ jsPDF }, { default: autoTable }] = await Promise.all([import('jspdf'), import('jspdf-autotable')]);
+  return { jsPDF, autoTable };
+};
+
+// Abas que precisam do histórico inteiro de reservas.
+const BOOKING_TABS = ['bookings', 'ranking', 'visitors'];
+
+const newestFirst = <T,>(key: (item: T) => string) => (a: T, b: T) => key(b).localeCompare(key(a));
+
 export default function Admin() {
   const { profile, user } = useAuth();
-  const { settings: globalSettings } = useSettings();
+  const { settings: globalSettings, refresh: refreshSettings } = useSettings();
   const navigate = useNavigate();
   const isSystemAdmin = profile?.role === 'admin' || user?.email === 'tennisffc2@gmail.com';
   // Anyone allowed to manage championships: system admins, professors, or members granted the flag.
@@ -306,92 +315,55 @@ export default function Admin() {
     });
   };
 
+  const onLoadError = (what: string) => (error: any) => {
+    console.error(`Error loading ${what}:`, error);
+    setFirestoreError(`Erro no banco de dados: ${error?.message || 'Erro desconhecido'}`);
+    setLoading(false);
+  };
+
   useEffect(() => {
     if (!canManage) return;
-
-    const fetchAll = async () => {
-      setLoading(true);
-      try {
-        const fetchCollection = async (collName: string, queryOrColl: any) => {
-          try {
-            return await getDocs(queryOrColl);
-          } catch (err) {
-            console.error(`Error fetching ${collName}:`, err);
-            handleFirestoreError(err, OperationType.LIST, collName);
-            return { docs: [] };
-          }
-        };
-
-        const [usersSnap, bookingsSnap, alertsSnap, maintenanceSnap, champSnap, regSnap, matchSnap] = await Promise.all([
-          fetchCollection('users', collection(db, 'users')),
-          fetchCollection('bookings', query(collection(db, 'bookings'), orderBy('date', 'desc'), orderBy('startTime', 'desc'))),
-          isSystemAdmin ? fetchCollection('admin_alerts', query(collection(db, 'admin_alerts'), orderBy('created_at', 'desc'))) : Promise.resolve({ docs: [] }),
-          isSystemAdmin ? fetchCollection('maintenance_reports', query(collection(db, 'maintenance_reports'), orderBy('created_at', 'desc'))) : Promise.resolve({ docs: [] }),
-          fetchCollection('championships', query(collection(db, 'championships'), orderBy('created_at', 'desc'))),
-          fetchCollection('championship_registrations', query(collection(db, 'championship_registrations'), where('status', '==', 'confirmed'))),
-          fetchCollection('championship_matches', query(collection(db, 'championship_matches'), orderBy('round', 'asc'), orderBy('matchNumber', 'asc')))
-        ]);
-
-        let settingsSnap;
-        try {
-          settingsSnap = await getDoc(doc(db, 'settings', 'club_profile'));
-        } catch (err) {
-          console.error("Error fetching settings:", err);
-          handleFirestoreError(err, OperationType.GET, 'settings/club_profile');
-        }
-
-        setUsers(usersSnap.docs.map(d => d.data() as UserProfile));
-        setBookings(bookingsSnap.docs.map(d => d.data() as Booking));
-        setAlerts(alertsSnap.docs.map(d => d.data() as AdminAlert));
-        setMaintenanceReports(maintenanceSnap.docs.map(d => d.data() as MaintenanceReport));
-        setChampionships(champSnap.docs.map(d => d.data() as Championship));
-        setChampionshipRegistrations(regSnap.docs.map(d => d.data() as ChampionshipRegistration));
-        setChampionshipMatches(matchSnap.docs.map(d => d.data() as ChampionshipMatch));
-
-        setFirestoreError(null);
-      } catch (error: any) {
-        console.error('Error fetching admin data:', error);
-        setFirestoreError(`Erro no banco de dados: ${error.message}`);
-      } finally {
+    const unsubs = [
+      onSnapshot(collection(db, 'users'), (snap) => {
+        setUsers(snap.docs.map(d => d.data() as UserProfile));
         setLoading(false);
-      }
-    };
-
-    fetchAll();
-
-    const unsubUsers = onSnapshot(collection(db, 'users'), (snap) => {
-      setUsers(snap.docs.map(d => d.data() as UserProfile));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'users'));
-    const unsubBookings = onSnapshot(collection(db, 'bookings'), (snap) => {
-      setBookings(snap.docs.map(d => d.data() as Booking));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'bookings'));
-    const unsubAlerts = isSystemAdmin ? onSnapshot(collection(db, 'admin_alerts'), (snap) => {
-      setAlerts(snap.docs.map(d => d.data() as AdminAlert));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'admin_alerts')) : () => {};
-
-    const unsubMaintenance = isSystemAdmin ? onSnapshot(collection(db, 'maintenance_reports'), (snap) => {
-      setMaintenanceReports(snap.docs.map(d => d.data() as MaintenanceReport));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'maintenance_reports')) : () => {};
-    const unsubChamps = onSnapshot(collection(db, 'championships'), (snap) => {
-      setChampionships(snap.docs.map(d => d.data() as Championship));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'championships'));
-    const unsubRegs = onSnapshot(collection(db, 'championship_registrations'), (snap) => {
-      setChampionshipRegistrations(snap.docs.map(d => d.data() as ChampionshipRegistration));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'championship_registrations'));
-    const unsubMatches = onSnapshot(collection(db, 'championship_matches'), (snap) => {
-      setChampionshipMatches(snap.docs.map(d => d.data() as ChampionshipMatch));
-    }, (err) => handleFirestoreError(err, OperationType.GET, 'championship_matches'));
-
-    return () => {
-      unsubUsers();
-      unsubBookings();
-      unsubAlerts();
-      unsubMaintenance();
-      unsubChamps();
-      unsubRegs();
-      unsubMatches();
-    };
+      }, onLoadError('users')),
+      onSnapshot(collection(db, 'championships'), (snap) => {
+        setChampionships(snap.docs.map(d => d.data() as Championship).sort(newestFirst(c => c.created_at || '')));
+      }, onLoadError('championships')),
+      onSnapshot(collection(db, 'championship_registrations'), (snap) => {
+        setChampionshipRegistrations(snap.docs.map(d => d.data() as ChampionshipRegistration));
+      }, onLoadError('championship_registrations')),
+      onSnapshot(collection(db, 'championship_matches'), (snap) => {
+        setChampionshipMatches(snap.docs.map(d => d.data() as ChampionshipMatch).sort((a, b) => a.round - b.round || a.matchNumber - b.matchNumber));
+      }, onLoadError('championship_matches')),
+    ];
+    if (isSystemAdmin) {
+      unsubs.push(
+        onSnapshot(collection(db, 'admin_alerts'), (snap) => {
+          setAlerts(snap.docs.map(d => d.data() as AdminAlert).sort(newestFirst(a => a.created_at || '')));
+        }, onLoadError('admin_alerts')),
+        onSnapshot(collection(db, 'maintenance_reports'), (snap) => {
+          setMaintenanceReports(snap.docs.map(d => d.data() as MaintenanceReport).sort(newestFirst(r => r.created_at || '')));
+        }, onLoadError('maintenance_reports')),
+      );
+    }
+    return () => unsubs.forEach(unsub => unsub());
   }, [profile?.uid, profile?.role, profile?.canManageChampionships]);
+
+  // O histórico só é lido quando uma dessas abas é aberta.
+  const [bookingsOpened, setBookingsOpened] = useState(false);
+  const [bookingsReady, setBookingsReady] = useState(false);
+  useEffect(() => {
+    if (BOOKING_TABS.includes(activeTab)) setBookingsOpened(true);
+  }, [activeTab]);
+  useEffect(() => {
+    if (!canManage || !bookingsOpened) return;
+    return onSnapshot(collection(db, 'bookings'), (snap) => {
+      setBookings(snap.docs.map(d => d.data() as Booking).sort(newestFirst(b => `${b.date || ''} ${b.startTime}`)));
+      setBookingsReady(true);
+    }, onLoadError('bookings'));
+  }, [profile?.uid, bookingsOpened]);
 
   const filteredBookings = React.useMemo(() => {
     if (bookingFilter === 'all') return bookings;
@@ -590,6 +562,7 @@ export default function Admin() {
     } catch (error) {
       console.error('Error marking report read:', error);
       handleFirestoreError(error, OperationType.UPDATE, `maintenance_reports/${reportId}`);
+      showAlert("Erro", "Não foi possível marcar o relato como lido.", "error");
     }
   };
 
@@ -604,6 +577,7 @@ export default function Admin() {
         } catch (error) {
           console.error('Error deleting report:', error);
           handleFirestoreError(error, OperationType.DELETE, `maintenance_reports/${reportId}`);
+          showAlert("Erro", "Não foi possível excluir o relato.", "error");
         }
       }
     );
@@ -615,6 +589,7 @@ export default function Admin() {
     } catch (error) {
       console.error('Error marking alert read:', error);
       handleFirestoreError(error, OperationType.UPDATE, `admin_alerts/${alertId}`);
+      showAlert("Erro", "Não foi possível marcar o alerta como lido.", "error");
     }
   };
 
@@ -650,10 +625,8 @@ export default function Admin() {
       let downloadURL = '';
       
       try {
-        const { ref, uploadBytes, getDownloadURL } = await import('firebase/storage');
-        const { storage } = await import('../firebase');
-        
-        const storageRef = ref(storage, `club_assets/logo_${Date.now()}_${file.name}`);
+        const { getStorage, ref, uploadBytes, getDownloadURL } = await import('firebase/storage');
+        const storageRef = ref(getStorage(app), `club_assets/logo_${Date.now()}_${file.name}`);
         const snapshot = await uploadBytes(storageRef, file);
         downloadURL = await getDownloadURL(snapshot.ref);
         console.log("Uploaded to Storage successfully");
@@ -677,7 +650,8 @@ export default function Admin() {
           clubName: "Ferroviário Futebol Clube",
           updated_at: new Date().toISOString()
         }, { merge: true });
-        
+        void refreshSettings();
+
         showAlert("Sucesso", "Logo salva com sucesso!", "success");
       }
     } catch (error: any) {
@@ -695,6 +669,7 @@ export default function Admin() {
         clubName: clubNameInput,
         updated_at: new Date().toISOString()
       }, { merge: true });
+      void refreshSettings();
       showAlert("Sucesso", "Configurações do clube atualizadas!", "success");
     } catch (error) {
       console.error('Error updating settings:', error);
@@ -711,6 +686,7 @@ export default function Admin() {
         requireRegisteredPartner: newStatus,
         updated_at: new Date().toISOString()
       });
+      void refreshSettings();
       showAlert("Sucesso", `Configuração atualizada: ${newStatus ? 'Parceiro obrigatório cadastrado' : 'Convidado permitido'}`, "success");
     } catch (error) {
       console.error('Error updating settings:', error);
@@ -718,7 +694,8 @@ export default function Admin() {
     }
   };
 
-  const generatePDF = (type: 'week' | 'month') => {
+  const generatePDF = async (type: 'week' | 'month') => {
+    const { jsPDF, autoTable } = await loadPdfTools();
     const doc = new jsPDF();
     const now = new Date();
     const title = type === 'week' ? 'Relatório Semanal de Agendamentos' : 'Relatório Mensal de Agendamentos';
@@ -774,7 +751,8 @@ export default function Admin() {
     showAlert("Sucesso", "PDF gerado com sucesso!", 'success');
   };
 
-  const handleGenerateUserReport = () => {
+  const handleGenerateUserReport = async () => {
+    const { jsPDF, autoTable } = await loadPdfTools();
     const doc = new jsPDF();
     
     doc.setFontSize(18);
@@ -1389,7 +1367,7 @@ export default function Admin() {
     }
   };
 
-  const handleGenerateFinancialReport = (championshipId: string) => {
+  const handleGenerateFinancialReport = async (championshipId: string) => {
     const champ = championships.find(c => c.id === championshipId);
     if (!champ) return;
 
@@ -1402,6 +1380,7 @@ export default function Admin() {
     const totalPending = pendingRegs.length * fee;
     const totalExpected = regs.length * fee;
 
+    const { jsPDF, autoTable } = await loadPdfTools();
     const doc = new jsPDF();
     
     doc.setFontSize(20);
@@ -1749,6 +1728,10 @@ export default function Admin() {
         </div>
       )}
 
+      {BOOKING_TABS.includes(activeTab) && !bookingsReady && (
+        <p className="py-6 text-center text-sm font-medium text-zinc-500">Carregando reservas...</p>
+      )}
+
       {activeTab === 'bookings' && (
           <div className="space-y-4">
             <div className="flex flex-wrap gap-3 items-center justify-between bg-white p-4 rounded-xl shadow-sm border border-zinc-100">
@@ -1772,17 +1755,19 @@ export default function Admin() {
                   Este Mês
                 </button>
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   onClick={() => generatePDF('week')}
-                  className="flex items-center gap-2 px-3 py-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 rounded-lg hover:bg-emerald-100 border border-emerald-100"
+                  disabled={!bookingsReady}
+                  className="flex items-center gap-2 px-3 py-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 rounded-lg hover:bg-emerald-100 border border-emerald-100 disabled:opacity-50"
                 >
                   <FileText className="w-4 h-4" />
                   PDF Semanal
                 </button>
                 <button
                   onClick={() => generatePDF('month')}
-                  className="flex items-center gap-2 px-3 py-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 rounded-lg hover:bg-emerald-100 border border-emerald-100"
+                  disabled={!bookingsReady}
+                  className="flex items-center gap-2 px-3 py-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 rounded-lg hover:bg-emerald-100 border border-emerald-100 disabled:opacity-50"
                 >
                   <FileText className="w-4 h-4" />
                   PDF Mensal
@@ -2043,11 +2028,11 @@ export default function Admin() {
                             value={clubNameInput}
                             onChange={(e) => setClubNameInput(e.target.value)}
                             placeholder="Ex: Ferroviário Futebol Clube"
-                            className="flex-grow text-xs border-zinc-300 rounded-lg focus:ring-emerald-500 focus:border-emerald-500 px-3 py-2"
+                            className="flex-grow min-w-0 text-xs border-zinc-300 rounded-lg focus:ring-emerald-500 focus:border-emerald-500 px-3 py-2"
                           />
                           <button
                             onClick={handleUpdateSettings}
-                            className="px-4 py-2 bg-emerald-600 text-white text-xs font-bold rounded-lg hover:bg-emerald-700 transition-all shadow-sm"
+                            className="shrink-0 px-4 py-2 bg-emerald-600 text-white text-xs font-bold rounded-lg hover:bg-emerald-700 transition-all shadow-sm"
                           >
                             Salvar Nome
                           </button>
@@ -2097,11 +2082,11 @@ export default function Admin() {
                               value={logoInput}
                               onChange={(e) => setLogoInput(e.target.value)}
                               placeholder="https://exemplo.com/logo.png"
-                              className="flex-grow text-xs border-zinc-300 rounded-lg focus:ring-emerald-500 focus:border-emerald-500 px-3 py-2"
+                              className="flex-grow min-w-0 text-xs border-zinc-300 rounded-lg focus:ring-emerald-500 focus:border-emerald-500 px-3 py-2"
                             />
                             <button
                               onClick={handleUpdateSettings}
-                              className="px-4 py-2 bg-emerald-600 text-white text-xs font-bold rounded-lg hover:bg-emerald-700 transition-all shadow-sm"
+                              className="shrink-0 px-4 py-2 bg-emerald-600 text-white text-xs font-bold rounded-lg hover:bg-emerald-700 transition-all shadow-sm"
                             >
                               Salvar URL
                             </button>

@@ -221,6 +221,41 @@ service cloud.firestore {
              isValidDateString(data.created_at);
     }
 
+    // Aviso para todos os sócios. Só estes campos: sem texto livre e sem quem
+    // avisou, porque a denúncia é anônima e qualquer sócio pode ler o documento.
+    function isValidClubNotice(data) {
+      return data.keys().hasOnly(['id', 'kind', 'courtId', 'date', 'startTime', 'endTime', 'created_at', 'expiresAt']) &&
+             hasRequiredFields(['kind', 'courtId', 'created_at', 'expiresAt']) &&
+             data.kind in ['empty', 'lights', 'maintenance'] &&
+             data.courtId in ['court1', 'court2'] &&
+             isValidDateString(data.created_at) &&
+             isValidDateString(data.expiresAt);
+    }
+
+    // Início da reserva. São Paulo é UTC-3 o ano inteiro.
+    function bookingStart(data) {
+      return timestamp.date(int(data.date.split('-')[0]), int(data.date.split('-')[1]), int(data.date.split('-')[2])) +
+             duration.value(int(data.startTime.split(':')[0]) * 60 + int(data.startTime.split(':')[1]) + 180, 'm');
+    }
+
+    // "Acusar Vazia": qualquer sócio pode liberar uma quadra reservada em que
+    // ninguém apareceu, só durante o jogo (o app mostra o botão de 20 a 90 min).
+    function isReportingEmptyCourt() {
+      return resource.data.status == 'confirmed' &&
+             resource.data.get('isFixed', false) == false &&
+             request.resource.data.status == 'no-show' &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updated_at']) &&
+             request.time > bookingStart(resource.data) + duration.value(15, 'm') &&
+             request.time < bookingStart(resource.data) + duration.value(95, 'm');
+    }
+
+    // O sócio edita o próprio cadastro, mas não o próprio cargo nem as próprias punições.
+    function changesOnlyOwnData() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return !changed.hasAny(['uid', 'role', 'allowedCourt1', 'penaltyUntil', 'suspensionUntil', 'noShowCount']) &&
+             (!changed.hasAny(['canManageChampionships']) || isProfessor());
+    }
+
     function isValidMaintenanceReport(data) {
       return hasRequiredFields(['message', 'status', 'read', 'created_at']) &&
              data.message is string && data.message.size() > 0 && data.message.size() <= 1000 &&
@@ -236,9 +271,10 @@ service cloud.firestore {
     match /users/{uid} {
       allow read: if isAuthenticated();
       allow create: if isAuthenticated() && isOwner(uid) && isValidUser(request.resource.data) && 
-                    (request.resource.data.role == 'user' || isAdmin());
+                    ((request.resource.data.role == 'user' &&
+                      !request.resource.data.keys().hasAny(['allowedCourt1', 'canManageChampionships'])) || isAdmin());
       allow update: if isAuthenticated() && (
-        isOwner(uid) || 
+        (isOwner(uid) && changesOnlyOwnData()) || 
         isAdmin() || 
         (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['credits', 'updated_at']))
       );
@@ -255,6 +291,7 @@ service cloud.firestore {
                      (resource.data.professorName != null && resource.data.professorName == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.fullName) ||
                      isAdmin() || 
                      isProfessor() || 
+                     isReportingEmptyCourt() ||
                      (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['maintenanceConfirmed', 'observation', 'updated_at'])));
       // Any professor may delete any lesson booking (mirrors the update rule's blanket
       // isProfessor() grant) — a lesson's stored professorName can drift from the
@@ -316,6 +353,13 @@ service cloud.firestore {
       allow read: if isAuthenticated();
       allow create: if isAuthenticated() && isValidSlotNotification(request.resource.data);
       allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Avisos para todos: criar uma vez só (repetir o mesmo aviso é recusado).
+    match /club_notices/{noticeId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isValidClubNotice(request.resource.data);
+      allow delete: if isAdmin();
     }
 
     match /maintenance_reports/{reportId} {

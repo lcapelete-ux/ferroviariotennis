@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 
@@ -50,15 +50,9 @@ const LogoCrest = ({ customLogoUrl, showDefault = false }: { customLogoUrl?: str
 
 export default function Landing() {
   const navigate = useNavigate();
-  const [isExiting, setIsExiting] = useState(false);
   const { settings } = useSettings();
 
-  const handleEnter = () => {
-    setIsExiting(true);
-    setTimeout(() => {
-      navigate('/login');
-    }, 800);
-  };
+  const handleEnter = () => navigate('/login');
 
   return (
     <div className="relative min-h-screen w-full bg-[#9c4221] font-sans flex flex-col items-center justify-center overflow-hidden selection:bg-[#004b23] selection:text-white">
@@ -90,61 +84,56 @@ export default function Landing() {
         </div>
       </div>
 
-      <AnimatePresence>
-        {!isExiting && (
-          <motion.div 
-            initial={{ opacity: 0, y: 10 }}
+      <motion.div 
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.8 }}
+        className="relative z-10 flex flex-col items-center text-center max-w-6xl w-full px-6"
+      >
+        <LogoCrest customLogoUrl={settings?.logoUrl} showDefault={!!settings && !settings.logoUrl} />
+
+        <div className="space-y-6 mb-16 md:mb-20">
+          <motion.h1 
+            initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 1.05 }}
-            transition={{ duration: 0.8 }}
-            className="relative z-10 flex flex-col items-center text-center max-w-6xl w-full px-6"
+            transition={{ delay: 0.3, duration: 1 }}
+            className="text-5xl md:text-8xl lg:text-9xl font-serif text-[#faf7f2] tracking-tight leading-[0.95] drop-shadow-[0_10px_20px_rgba(0,0,0,0.3)]"
           >
-            <LogoCrest customLogoUrl={settings?.logoUrl} showDefault={!!settings && !settings.logoUrl} />
+            Exclusividade e Tradição
+          </motion.h1>
+          <motion.p 
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ delay: 0.5, duration: 1 }}
+            className="text-2xl md:text-5xl lg:text-6xl font-serif italic text-[#faf7f2]/80 drop-shadow-lg"
+          >
+            na quadra de saibro.
+          </motion.p>
+        </div>
 
-            <div className="space-y-6 mb-16 md:mb-20">
-              <motion.h1 
-                initial={{ opacity: 0, y: 20 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: 0.3, duration: 1 }}
-                className="text-5xl md:text-8xl lg:text-9xl font-serif text-[#faf7f2] tracking-tight leading-[0.95] drop-shadow-[0_10px_20px_rgba(0,0,0,0.3)]"
-              >
-                Exclusividade e Tradição
-              </motion.h1>
-              <motion.p 
-                initial={{ opacity: 0, y: 20 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: 0.5, duration: 1 }}
-                className="text-2xl md:text-5xl lg:text-6xl font-serif italic text-[#faf7f2]/80 drop-shadow-lg"
-              >
-                na quadra de saibro.
-              </motion.p>
-            </div>
+        <motion.div 
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ delay: 0.7 }}
+          className="flex flex-col items-center gap-6"
+        >
+          <div className="flex flex-col items-center gap-1.5">
+            <p className="text-[#faf7f2] text-[10px] md:text-sm font-sans font-bold uppercase tracking-[0.4em]">Área do Tenista</p>
+            <p className="text-[#faf7f2]/40 text-[9px] md:text-xs font-sans uppercase tracking-[0.2em] font-medium leading-none">
+              {settings?.clubName || "Ferroviário Futebol Clube"}
+            </p>
+          </div>
 
-            <motion.div 
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ delay: 0.7 }}
-              className="flex flex-col items-center gap-6"
-            >
-              <div className="flex flex-col items-center gap-1.5">
-                <p className="text-[#faf7f2] text-[10px] md:text-sm font-sans font-bold uppercase tracking-[0.4em]">Área do Tenista</p>
-                <p className="text-[#faf7f2]/40 text-[9px] md:text-xs font-sans uppercase tracking-[0.2em] font-medium leading-none">
-                  {settings?.clubName || "Ferroviário Futebol Clube"}
-                </p>
-              </div>
-
-              <motion.button
-                whileHover={{ scale: 1.02, backgroundColor: "#ffffff" }}
-                whileTap={{ scale: 0.98 }}
-                onClick={handleEnter}
-                className="bg-[#faf7f2]/95 text-[#004b23] px-8 py-2.5 rounded-full font-sans font-bold text-[10px] md:text-xs uppercase tracking-[0.2em] shadow-lg transition-all duration-300 border border-white/10"
-              >
-                Acessar Clube
-              </motion.button>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+          <motion.button
+            whileHover={{ scale: 1.02, backgroundColor: "#ffffff" }}
+            whileTap={{ scale: 0.98 }}
+            onClick={handleEnter}
+            className="bg-[#faf7f2]/95 text-[#004b23] px-8 py-2.5 rounded-full font-sans font-bold text-[10px] md:text-xs uppercase tracking-[0.2em] shadow-lg transition-all duration-300 border border-white/10"
+          >
+            Acessar Clube
+          </motion.button>
+        </motion.div>
+      </motion.div>
 
       <motion.div 
         initial={{ opacity: 0 }}
@@ -158,16 +147,6 @@ export default function Landing() {
       </motion.div>
 
       {/* Transition Overlay */}
-      <AnimatePresence>
-        {isExiting && (
-          <motion.div 
-            initial={{ y: "100%" }}
-            animate={{ y: 0 }}
-            transition={{ duration: 0.6, ease: "circIn" }}
-            className="fixed inset-0 bg-[#004b23] z-[100]"
-          />
-        )}
-      </AnimatePresence>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, PROFILE_KEY } from '../firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { doc, onSnapshot, setDoc, getDoc, updateDoc } from 'firebase/firestore';
 import { UserProfile } from '../types';
@@ -11,15 +11,28 @@ interface AuthContextType {
   error: string | null;
 }
 
+/**
+ * Último perfil visto neste aparelho. Permite abrir a agenda na hora, enquanto o
+ * Firebase confirma o login por trás; os dados continuam protegidos pelas regras.
+ */
+export const readCachedProfile = (): UserProfile | null => {
+  try { return JSON.parse(localStorage.getItem(PROFILE_KEY) || 'null'); } catch { return null; }
+};
+
 const AuthContext = createContext<AuthContextType>({ user: null, profile: null, loading: true, error: null });
 
 export const useAuth = () => useContext(AuthContext);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
-  const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [profile, setProfile] = useState<UserProfile | null>(readCachedProfile);
+  const [loading, setLoading] = useState(!profile);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!profile) return;
+    try { localStorage.setItem(PROFILE_KEY, JSON.stringify(profile)); } catch { /* só abre mais devagar */ }
+  }, [profile]);
 
   useEffect(() => {
     let unsubProfile: (() => void) | null = null;
@@ -100,6 +113,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setLoading(false);
           }
         } else {
+          localStorage.removeItem(PROFILE_KEY);
           setProfile(null);
           setLoading(false);
         }

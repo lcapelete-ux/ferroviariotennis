@@ -121,6 +121,8 @@ export default async (_req: Request) => {
   }
 };
 
-// Runs every 5 minutes so transitions happen within 5 minutes of the target time.
+// Sundays only, every 5 minutes from 11:00 to 13:55 BRT (the schedule is in UTC): zeroes at
+// 11:00, refills at 11:15, and the remaining runs are retries in case one of those fails.
+// Running all week would burn the free plan's monthly credits for nothing.
 // The atomic Firestore claim ensures each milestone is applied exactly once.
-export const config = { schedule: '*/5 * * * *' };
+export const config = { schedule: '*/5 14-16 * * 0' };
