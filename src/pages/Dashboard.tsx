@@ -5,7 +5,7 @@ import { format, startOfWeek, addDays, isSameDay, parseISO, setHours, setMinutes
 import { ptBR } from 'date-fns/locale';
 import { isBookingOpen, getAvailableSlots, isDoublesOnly, calculateEndTime, getBookingLimit, isFridayOpenPlay as checkFridayOpenPlay } from '../utils/bookingRules';
 import { setWinner, matchWinnerFromSets, needsThirdSet, trimSets, formatSetsScore, setsWonCount } from '../utils/tennisScore';
-import { LogOut, User as UserIcon, Users, Calendar, Info, Clock, AlertCircle, Check, X, CalendarCheck, GraduationCap, Edit2, Trash2, LayoutGrid, List, CalendarDays, UserCheck, Bell, BellRing, Smartphone, Trophy, UserPlus, Shield, Share2, RefreshCw, Menu, ChevronLeft, ChevronRight, Wrench, FileText } from 'lucide-react';
+import { LogOut, User as UserIcon, Users, Calendar, Info, Clock, AlertCircle, Check, X, CalendarCheck, CalendarOff, GraduationCap, Edit2, Trash2, LayoutGrid, List, CalendarDays, UserCheck, Bell, BellRing, Smartphone, Trophy, UserPlus, Shield, Share2, RefreshCw, Menu, ChevronLeft, ChevronRight, Wrench, FileText } from 'lucide-react';
 import { logout, auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, getDocs, query, where, orderBy, limit, getDoc, writeBatch } from 'firebase/firestore';
 import { useNavigate } from 'react-router-dom';
@@ -34,6 +34,22 @@ const fmtDate = (
   } catch {
     return fallback;
   }
+};
+
+/**
+ * Next calendar date a fixed (weekly) booking is due to occur, skipping dates
+ * already provisionally released (exceptDates). Searches up to ~8 weeks ahead
+ * so clicking the "release" action repeatedly queues up further weeks too.
+ */
+const nextFixedOccurrence = (booking: Booking): Date => {
+  const today = new Date();
+  for (let i = 0; i < 60; i++) {
+    const candidate = addDays(today, i);
+    if (candidate.getDay() === booking.dayOfWeek && !booking.exceptDates?.includes(format(candidate, 'yyyy-MM-dd'))) {
+      return candidate;
+    }
+  }
+  return today;
 };
 
 const TennisCourt = ({ className }: { className?: string }) => (
@@ -1325,8 +1341,8 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
 
         await batch.commit();
         
-        showAlert("Sucesso", booking.isFixed && mode === 'permanent' ? "Aula fixa removida permanentemente." : 
-                 booking.isFixed && mode === 'today' ? "Aula cancelada apenas para hoje." :
+        showAlert("Sucesso", booking.isFixed && mode === 'permanent' ? "Aula fixa removida permanentemente." :
+                 booking.isFixed && mode === 'today' ? `Quadra liberada para ${fmtDate(targetDate, "EEEE (dd/MM)", { locale: ptBR })}.` :
                  "Agendamento cancelado com sucesso.", 'success');
         fetchBookings();
       } catch (err) {
@@ -1349,9 +1365,10 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
     }
 
     if (booking.isFixed && (profile?.role === 'admin' || profile?.role === 'professor')) {
+      const targetDateLabel = fmtDate(targetDate, "EEEE (dd/MM)", { locale: ptBR });
       showConfirm(
         "Opções de Cancelamento",
-        "Esta é uma aula fixa. Deseja cancelar apenas a ocorrência de HOJE ou remover o agendamento PERMANENTEMENTE?",
+        `Esta é uma aula fixa. Deseja liberar a quadra apenas em ${targetDateLabel} ou remover o agendamento PERMANENTEMENTE?`,
         () => performCancellation('permanent'),
         undefined,
         "Excluir Permanente",
@@ -1359,7 +1376,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
         undefined,
         false,
         () => performCancellation('today'),
-        "Cancelar Apenas Hoje"
+        `Liberar Só ${targetDateLabel}`
       );
       return;
     }
@@ -1408,6 +1425,47 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
         </div>
       ),
       true // confirmDisabled initially
+    );
+  };
+
+  // Lets a professor (or admin) provisionally skip just the next occurrence of a
+  // fixed lesson, freeing the court for that single day without touching the
+  // recurring weekly booking — distinct from (and safer than) deleting it outright.
+  const handleReleaseFixedLesson = (booking: Booking) => {
+    const isProfessorOfThisBooking = booking.professorName === profile?.fullName;
+    const canManage = profile?.role === 'admin' ||
+      (profile?.role === 'professor' && (booking.type === 'lesson' || isProfessorOfThisBooking));
+    if (!canManage) {
+      showAlert("Sem permissão", "Você não tem permissão para liberar esta aula.", "warning");
+      return;
+    }
+
+    const occurrence = nextFixedOccurrence(booking);
+    const dateStr = format(occurrence, 'yyyy-MM-dd');
+    const dateLabel = fmtDate(occurrence, "EEEE (dd/MM)", { locale: ptBR });
+
+    showConfirm(
+      "Liberar Quadra",
+      `A quadra ficará livre para outros sócios agendarem em ${dateLabel}. O horário fixo continua normalmente nas semanas seguintes. Deseja continuar?`,
+      async () => {
+        try {
+          await updateDoc(doc(db, 'bookings', booking.id), {
+            exceptDates: [...(booking.exceptDates || []), dateStr],
+            updated_at: new Date().toISOString(),
+          });
+          showAlert("Sucesso", `Quadra liberada para ${dateLabel}.`, "success");
+          fetchBookings();
+        } catch (err: any) {
+          console.error('Erro ao liberar aula:', err);
+          const msg = err?.code === 'permission-denied'
+            ? 'Permissão negada pelo Firestore. Confirme que as regras foram publicadas.'
+            : (err?.message || String(err));
+          showAlert("Erro", msg, "error");
+        }
+      },
+      undefined,
+      "Sim, Liberar",
+      "Voltar"
     );
   };
 
@@ -2427,9 +2485,18 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                       <p className="text-sm text-zinc-500">
                         {booking.type === 'lesson' ? 'Aula' : booking.type === 'double' ? 'Duplas' : 'Simples'}
                       </p>
-                      <div className="flex gap-2">
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        {booking.isFixed && (profile?.role === 'admin' || profile?.role === 'professor') && (
+                          <button
+                            onClick={() => handleReleaseFixedLesson(booking)}
+                            className="flex-1 py-2 px-4 rounded-xl bg-amber-50 text-amber-700 text-xs font-bold hover:bg-amber-100 transition-colors flex items-center justify-center gap-2"
+                          >
+                            <CalendarOff className="w-3 h-3" />
+                            Liberar
+                          </button>
+                        )}
                         <button
-                          onClick={() => handleCancelBooking(booking, booking.isFixed ? new Date() : undefined)}
+                          onClick={() => handleCancelBooking(booking, booking.isFixed ? nextFixedOccurrence(booking) : undefined)}
                           className="flex-1 py-2 px-4 rounded-xl bg-red-50 text-red-600 text-xs font-bold hover:bg-red-100 transition-colors flex items-center justify-center gap-2"
                         >
                           <Trash2 className="w-3 h-3" />
@@ -3035,16 +3102,25 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                               </p>
                             )}
                             {(profile?.role === 'admin' || profile?.role === 'professor') && (
-                              <div className="flex gap-2 mt-3">
-                                <button 
+                              <div className="flex flex-col sm:flex-row gap-2 mt-3">
+                                {booking.isFixed && (
+                                  <button
+                                    onClick={() => handleReleaseFixedLesson(booking)}
+                                    className="flex-1 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-[10px] font-bold text-amber-700 transition-colors flex items-center justify-center gap-1.5"
+                                  >
+                                    <CalendarOff className="w-3 h-3" />
+                                    Liberar
+                                  </button>
+                                )}
+                                <button
                                   onClick={() => handleEditBooking(booking)}
                                   className="flex-1 py-1.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-[10px] font-bold text-zinc-600 transition-colors flex items-center justify-center gap-1.5"
                                 >
                                   <Edit2 className="w-3 h-3" />
                                   Editar
                                 </button>
-                                <button 
-                                  onClick={() => handleCancelBooking(booking, booking.isFixed ? new Date() : undefined)}
+                                <button
+                                  onClick={() => handleCancelBooking(booking, booking.isFixed ? nextFixedOccurrence(booking) : undefined)}
                                   className="flex-1 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-[10px] font-bold text-red-600 transition-colors flex items-center justify-center gap-1.5"
                                 >
                                   <Trash2 className="w-3 h-3" />
@@ -3149,9 +3225,16 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                             <Edit2 className="w-4 h-4" />
                           </button>
                           <button
-                            onClick={() => handleCancelBooking(booking, new Date())}
+                            onClick={() => handleReleaseFixedLesson(booking)}
+                            className="p-2 rounded-lg bg-amber-50 text-amber-700 hover:bg-amber-100 transition-colors"
+                            title="Liberar Próxima Aula (quadra livre só nesse dia)"
+                          >
+                            <CalendarOff className="w-4 h-4" />
+                          </button>
+                          <button
+                            onClick={() => handleCancelBooking(booking, nextFixedOccurrence(booking))}
                             className="p-2 rounded-lg bg-red-50 text-red-600 hover:bg-red-100 transition-colors"
-                            title="Excluir Aula"
+                            title="Excluir Permanentemente"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
