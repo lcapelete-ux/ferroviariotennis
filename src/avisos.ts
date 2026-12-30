@@ -176,8 +176,8 @@ export function announceRelease(
   return () => void pushNotice(source, ref.id);
 }
 
-/** E-mail do clube, só para o admin. A senha de app do Gmail fica no servidor e nunca volta. */
-export const clubEmail = (): Promise<{ to: string | null }> => call({ action: 'email-status' });
+/** Quem recebe os problemas por e-mail, só para o admin. A senha de app do Gmail fica no servidor e nunca volta. */
+export const clubEmail = (): Promise<{ to: string[] | null }> => call({ action: 'email-status' });
 
 /** Só guarda se um e-mail de teste sair. Sem `key`, continua valendo a que já está salva. */
-export const saveClubEmail = (to: string, key: string): Promise<{ to: string }> => call({ action: 'email-save', to, key });
+export const saveClubEmail = (to: string, key: string): Promise<{ to: string[] }> => call({ action: 'email-save', to, key });

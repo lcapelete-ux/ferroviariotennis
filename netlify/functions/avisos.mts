@@ -5,21 +5,21 @@ import webpush, { type PushSubscription } from 'web-push';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { noticeText, type ClubNotice } from '../../src/utils/notices';
 
-// Servidor dos avisos: toca os celulares (Web Push) e manda os problemas para o
-// e-mail do clube (pelo Gmail do próprio clube).
+// Servidor dos avisos: toca os celulares (Web Push) e manda os problemas por
+// e-mail (pelo Gmail do próprio clube).
 //
 // O push não precisa de nenhuma senha configurada: as chaves são criadas na
-// primeira visita e guardadas no Netlify Blobs. O e-mail e a senha de app do Gmail o
-// admin cadastra pelo app e ficam no mesmo lugar, porque as configurações do
-// Firestore são públicas. Quem chama é conferido lendo o Firestore com o próprio
-// login da pessoa, então valem as regras do banco.
+// primeira visita e guardadas no Netlify Blobs. Os e-mails e a senha de app do
+// Gmail o admin cadastra pelo app e ficam no mesmo lugar, porque as configurações
+// do Firestore são públicas. Quem chama é conferido lendo o Firestore com o
+// próprio login da pessoa, então valem as regras do banco.
 //
 //   GET                                  -> chave pública usada para ativar
 //   POST { action: 'subscribe', ... }    -> guarda este aparelho
 //   POST { action: 'unsubscribe', ... }  -> esquece este aparelho
 //   POST { action: 'notify', ... }       -> envia um aviso já salvo no Firestore
-//   POST { action: 'email-status' }      -> e-mail cadastrado (só admin)
-//   POST { action: 'email-save', ... }   -> testa e guarda e-mail e senha de app (só admin)
+//   POST { action: 'email-status' }      -> e-mails cadastrados (só admin)
+//   POST { action: 'email-save', ... }   -> testa e guarda e-mails e senha de app (só admin)
 //
 // O app chama /api/avisos; o netlify.toml encaminha /api/* para as funções.
 
@@ -33,14 +33,14 @@ const CONCURRENCY = 40;
 // impede que o servidor seja usado para chamar endereços arbitrários.
 const PUSH_HOSTS = /^https:\/\/([\w-]+\.)*(googleapis\.com|push\.apple\.com|push\.services\.mozilla\.com|notify\.windows\.com)\//;
 
-// Os problemas também vão para o e-mail do clube; horário livre, não.
+// Os problemas também vão por e-mail; horário livre, não.
 const BY_EMAIL = ['lights', 'maintenance', 'other'];
 
 interface Device { uid: string; subscription: PushSubscription }
 // Conta que envia. A senha de app só vale para ela.
 const SENDER = 'tennisffc2@gmail.com';
 
-interface ClubEmail { to: string; key: string }
+interface ClubEmail { to: string[]; key: string }
 
 const HEADERS = {
   'Cache-Control': 'no-store',
@@ -94,7 +94,10 @@ async function subscribe(uid: string, token: string, subscription: PushSubscript
   return json({ ok: true });
 }
 
-const clubEmail = async () => (await store().get('email', { type: 'json' })) as ClubEmail | null;
+const clubEmail = async (): Promise<ClubEmail | null> => {
+  const saved = await store().get('email', { type: 'json' });
+  return saved && { ...saved, to: [saved.to].flat() }; // o primeiro formato guardava um e-mail só
+};
 
 /**
  * Quem lê as denúncias é admin: a própria regra do banco responde. Pede um documento
@@ -113,8 +116,8 @@ async function sendEmail({ to, key }: ClubEmail, subject: string, text: string):
     connectionTimeout: 6000, greetingTimeout: 6000, socketTimeout: 8000,
   });
   try {
-    await gmail.sendMail({ from: { name: 'Tennis FFC', address: SENDER }, to, subject, text });
-    return null;
+    const { rejected } = await gmail.sendMail({ from: { name: 'Tennis FFC', address: SENDER }, to, subject, text });
+    return rejected.length ? `O Gmail recusou este endereço: ${rejected.join(', ')}` : null;
   } catch (err) {
     const { code, responseCode } = err as { code?: string; responseCode?: number };
     console.error('[avisos] e-mail não enviado:', code, responseCode);
@@ -125,10 +128,13 @@ async function sendEmail({ to, key }: ClubEmail, subject: string, text: string):
 
 async function saveEmail(to: unknown, key: unknown) {
   const next: ClubEmail = {
-    to: typeof to === 'string' ? to.trim() : '',
+    // Um por linha, ou separados por vírgula ou espaço.
+    to: [...new Set(String(to ?? '').toLowerCase().split(/[\s,;]+/).filter(Boolean))],
     key: (typeof key === 'string' && key.replace(/\s/g, '')) || (await clubEmail())?.key || '',
   };
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(next.to)) return json({ error: 'Confira o e-mail digitado.' }, 400);
+  const wrong = next.to.filter(email => !/^[\w.+-]+@[\w-]+(\.[\w-]+)+$/.test(email));
+  if (wrong.length) return json({ error: `Confira este e-mail: ${wrong.join(', ')}` }, 400);
+  if (!next.to.length) return json({ error: 'Digite pelo menos um e-mail.' }, 400);
   // Também evita mandar ao Gmail a senha normal da conta, colada por engano.
   if (!/^[a-z]{16}$/.test(next.key)) return json({ error: 'A senha de app do Google tem 16 letras. Copie de novo e cole aqui.' }, 400);
   const problem = await sendEmail(next, 'Teste do app Tennis FFC', 'Funcionou! Os problemas que os sócios avisarem pelo app vão chegar neste e-mail.');

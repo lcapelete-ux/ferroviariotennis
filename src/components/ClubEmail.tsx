@@ -4,7 +4,7 @@ import { clubEmail, saveClubEmail } from '../avisos';
 
 /** Ajustes do admin: para onde vão, por e-mail, os problemas que os sócios avisam. */
 export default function ClubEmail() {
-  const [saved, setSaved] = useState<string | null>(); // undefined: ainda não se sabe
+  const [saved, setSaved] = useState<string[] | null>(); // undefined: ainda não se sabe
   const [to, setTo] = useState('');
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(true);
@@ -12,7 +12,7 @@ export default function ClubEmail() {
 
   useEffect(() => {
     clubEmail()
-      .then(({ to }) => { setSaved(to); setTo(to ?? ''); })
+      .then(({ to }) => { setSaved(to); setTo(to?.join('\n') ?? ''); })
       .catch(err => setResult({ ok: false, text: err.message }))
       .finally(() => setBusy(false));
   }, []);
@@ -22,10 +22,10 @@ export default function ClubEmail() {
     setBusy(true);
     setResult(null);
     try {
-      const { to: address } = await saveClubEmail(to, key);
-      setSaved(address);
+      const { to: list } = await saveClubEmail(to, key);
+      setSaved(list);
       setKey('');
-      setResult({ ok: true, text: `Pronto! Enviei um e-mail de teste para ${address}. Se não achar, olhe no spam.` });
+      setResult({ ok: true, text: `Pronto! Enviei um e-mail de teste para ${list.join(', ')}. Quem não achar deve olhar no spam.` });
     } catch (err) {
       setResult({ ok: false, text: (err as Error).message });
     } finally {
@@ -38,26 +38,28 @@ export default function ClubEmail() {
       <div>
         <h4 className="font-bold text-zinc-900 flex items-center gap-2">
           <Mail className="w-4 h-4 text-emerald-600" />
-          E-mail do Clube
+          E-mails do Clube
         </h4>
         <p className="text-xs text-zinc-500 mt-1">
-          Lâmpada queimada, quadra sem manutenção, quadra suja e outros problemas chegam também neste e-mail, sem o nome de quem avisou.
+          Lâmpada queimada, quadra sem manutenção, quadra suja e outros problemas chegam também por e-mail, sem o nome de quem avisou.
         </p>
         {saved !== undefined && (
-          <p className={`text-xs font-bold mt-2 ${saved ? 'text-emerald-700' : 'text-amber-700'}`}>
-            {saved ? `Ativo: ${saved}` : 'Ainda não configurado'}
+          <p className={`text-xs font-bold mt-2 break-words ${saved ? 'text-emerald-700' : 'text-amber-700'}`}>
+            {saved ? `Ativo: ${saved.join(', ')}` : 'Ainda não configurado'}
           </p>
         )}
       </div>
 
       <label className="block text-xs font-medium text-zinc-500">
-        E-mail que vai receber
-        <input
-          type="email"
+        E-mails que vão receber, um por linha
+        <textarea
+          rows={3}
           value={to}
           onChange={e => setTo(e.target.value)}
-          placeholder="clube@gmail.com"
+          placeholder={'clube@exemplo.com\ndiretoria@exemplo.com'}
           autoComplete="off"
+          autoCapitalize="none"
+          spellCheck={false}
           required
           className="mt-2 w-full text-sm text-zinc-900 bg-white border border-zinc-300 rounded-lg focus:ring-emerald-500 focus:border-emerald-500 px-3 py-2"
         />
@@ -94,7 +96,7 @@ export default function ClubEmail() {
       </button>
 
       {result && (
-        <p role="status" className={`text-xs font-bold ${result.ok ? 'text-emerald-700' : 'text-red-700'}`}>{result.text}</p>
+        <p role="status" className={`text-xs font-bold break-words ${result.ok ? 'text-emerald-700' : 'text-red-700'}`}>{result.text}</p>
       )}
     </form>
   );
