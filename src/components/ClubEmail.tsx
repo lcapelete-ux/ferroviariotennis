@@ -65,12 +65,12 @@ export default function ClubEmail() {
 
       {/* type="text": num campo de senha o navegador colocaria sozinho a senha do app. */}
       <label className="block text-xs font-medium text-zinc-500">
-        Chave do Resend
+        Senha de app do Gmail do clube
         <input
           type="text"
           value={key}
           onChange={e => setKey(e.target.value)}
-          placeholder={saved ? 'Já salva. Cole outra só para trocar.' : 're_...'}
+          placeholder={saved ? 'Já salva. Cole outra só para trocar.' : '16 letras'}
           autoComplete="off"
           autoCapitalize="none"
           spellCheck={false}
@@ -80,9 +80,9 @@ export default function ClubEmail() {
       </label>
 
       <p className="text-xs text-zinc-500">
-        O Resend é o serviço que envia os e-mails, grátis até 100 por dia. Crie a conta em{' '}
-        <a href="https://resend.com/signup" target="_blank" rel="noopener noreferrer" className="font-bold text-emerald-700 underline">resend.com</a>{' '}
-        <strong>com este mesmo e-mail</strong>, abra <strong>API Keys</strong>, crie uma chave e cole aqui.
+        Os avisos saem de <strong>tennisffc2@gmail.com</strong>. Entre nessa conta, abra{' '}
+        <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer" className="font-bold text-emerald-700 underline">Senhas de app</a>{' '}
+        (precisa da verificação em duas etapas ligada), crie uma e cole aqui. Não use a senha normal da conta.
       </p>
 
       <button

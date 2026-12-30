@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto';
 import { getStore } from '@netlify/blobs';
-import { Resend } from 'resend';
+import nodemailer from 'nodemailer';
 import webpush, { type PushSubscription } from 'web-push';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { noticeText, type ClubNotice } from '../../src/utils/notices';
 
 // Servidor dos avisos: toca os celulares (Web Push) e manda os problemas para o
-// e-mail do clube (Resend).
+// e-mail do clube (pelo Gmail do próprio clube).
 //
 // O push não precisa de nenhuma senha configurada: as chaves são criadas na
-// primeira visita e guardadas no Netlify Blobs. O e-mail e a chave do Resend o
+// primeira visita e guardadas no Netlify Blobs. O e-mail e a senha de app do Gmail o
 // admin cadastra pelo app e ficam no mesmo lugar, porque as configurações do
 // Firestore são públicas. Quem chama é conferido lendo o Firestore com o próprio
 // login da pessoa, então valem as regras do banco.
@@ -19,7 +19,7 @@ import { noticeText, type ClubNotice } from '../../src/utils/notices';
 //   POST { action: 'unsubscribe', ... }  -> esquece este aparelho
 //   POST { action: 'notify', ... }       -> envia um aviso já salvo no Firestore
 //   POST { action: 'email-status' }      -> e-mail cadastrado (só admin)
-//   POST { action: 'email-save', ... }   -> testa e guarda e-mail e chave (só admin)
+//   POST { action: 'email-save', ... }   -> testa e guarda e-mail e senha de app (só admin)
 //
 // O app chama /api/avisos; o netlify.toml encaminha /api/* para as funções.
 
@@ -37,6 +37,9 @@ const PUSH_HOSTS = /^https:\/\/([\w-]+\.)*(googleapis\.com|push\.apple\.com|push
 const BY_EMAIL = ['lights', 'maintenance', 'other'];
 
 interface Device { uid: string; subscription: PushSubscription }
+// Conta que envia. A senha de app só vale para ela.
+const SENDER = 'tennisffc2@gmail.com';
+
 interface ClubEmail { to: string; key: string }
 
 const HEADERS = {
@@ -93,29 +96,41 @@ async function subscribe(uid: string, token: string, subscription: PushSubscript
 
 const clubEmail = async () => (await store().get('email', { type: 'json' })) as ClubEmail | null;
 
-/** Quem lê as denúncias é admin: a própria regra do banco responde. */
-const isAdmin = async (token: string) =>
-  (await fetch(`${DOCS}/admin_alerts?pageSize=1`, { headers: { Authorization: `Bearer ${token}` } })).ok;
+/**
+ * Quem lê as denúncias é admin: a própria regra do banco responde. Pede um documento
+ * que não existe (404 = a regra deixou ler; 403 = não é admin), porque este banco
+ * recusa listas pela API REST até para quem tem permissão.
+ */
+const isAdmin = async (token: string) => {
+  const { status } = await fetch(`${DOCS}/admin_alerts/verificacao`, { headers: { Authorization: `Bearer ${token}` } });
+  return status === 200 || status === 404;
+};
 
 /** Devolve null se o e-mail saiu, ou o motivo de não ter saído. */
 async function sendEmail({ to, key }: ClubEmail, subject: string, text: string): Promise<string | null> {
-  const { error } = await new Resend(key).emails.send({ from: 'Tennis FFC <onboarding@resend.dev>', to, subject, text });
-  if (!error) return null;
-  console.error('[avisos] e-mail não enviado:', error.name, error.message);
-  // Sem domínio próprio, o Resend só entrega para o dono da conta.
-  if (/own email|testing emails|resend\.dev/i.test(error.message)) return 'Essa chave é de uma conta do Resend criada com outro e-mail. Crie a conta com o e-mail do clube e use a chave dela.';
-  if (/api key/i.test(error.message)) return 'O Resend não aceitou a chave. Copie de novo e cole aqui.';
-  return `O Resend não enviou o e-mail: ${error.message}`;
+  const gmail = nodemailer.createTransport({
+    host: 'smtp.gmail.com', port: 465, secure: true, auth: { user: SENDER, pass: key },
+    connectionTimeout: 6000, greetingTimeout: 6000, socketTimeout: 8000,
+  });
+  try {
+    await gmail.sendMail({ from: { name: 'Tennis FFC', address: SENDER }, to, subject, text });
+    return null;
+  } catch (err) {
+    const { code, responseCode } = err as { code?: string; responseCode?: number };
+    console.error('[avisos] e-mail não enviado:', code, responseCode);
+    if (code === 'EAUTH') return `O Gmail não aceitou a senha de app. Crie outra na conta ${SENDER} e cole aqui.`;
+    return 'O Gmail não enviou o e-mail. Tente de novo em alguns minutos.';
+  }
 }
 
 async function saveEmail(to: unknown, key: unknown) {
   const next: ClubEmail = {
     to: typeof to === 'string' ? to.trim() : '',
-    key: (typeof key === 'string' && key.trim()) || (await clubEmail())?.key || '',
+    key: (typeof key === 'string' && key.replace(/\s/g, '')) || (await clubEmail())?.key || '',
   };
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(next.to)) return json({ error: 'Confira o e-mail digitado.' }, 400);
-  // Também evita mandar ao Resend uma senha colada por engano.
-  if (!/^re_\w+$/.test(next.key)) return json({ error: 'A chave do Resend começa com re_. Copie de novo e cole aqui.' }, 400);
+  // Também evita mandar ao Gmail a senha normal da conta, colada por engano.
+  if (!/^[a-z]{16}$/.test(next.key)) return json({ error: 'A senha de app do Google tem 16 letras. Copie de novo e cole aqui.' }, 400);
   const problem = await sendEmail(next, 'Teste do app Tennis FFC', 'Funcionou! Os problemas que os sócios avisarem pelo app vão chegar neste e-mail.');
   if (problem) return json({ error: problem }, 400);
   await store().setJSON('email', next);
