@@ -52,9 +52,7 @@ service cloud.firestore {
     //   - bookingId: string (required)
     //   - bookingDate: string (required)
     //   - bookingTime: string (required)
-    //   - type: string (required, ['late_cancellation_attempt', 'no_show_report'])
-    //   - reporterId: string (optional)
-    //   - reporterName: string (optional)
+    //   - type: string (required, ['late_cancellation_attempt', 'no_show_report', 'empty_court_report', 'dirty_court_report'])
     //   - read: bool (required)
     //   - created_at: string (required, ISO8601)
     //
@@ -180,17 +178,20 @@ service cloud.firestore {
              isValidDateString(data.created_at);
     }
 
+    // Toda denúncia é anônima: o banco recusa a que disser quem avisou.
     function isValidAlert(data) {
       return hasRequiredFields(['userId', 'userName', 'bookingId', 'type', 'read', 'created_at']) &&
              data.type in ['late_cancellation_attempt', 'no_show_report', 'empty_court_report', 'dirty_court_report'] &&
+             data.get('reporterId', null) == null &&
+             data.get('reporterName', 'Sócio Anônimo') == 'Sócio Anônimo' &&
              data.read is bool &&
              isValidDateString(data.created_at);
     }
 
     function isValidDirtyCourtWarning(data) {
-      return hasRequiredFields(['bookingId', 'courtId', 'userId', 'userName', 'reporterId', 'reporterName', 'seen', 'created_at']) &&
+      return data.keys().hasOnly(['id', 'bookingId', 'courtId', 'bookingDate', 'startTime', 'userId', 'userName', 'seen', 'created_at']) &&
+             hasRequiredFields(['bookingId', 'courtId', 'userId', 'userName', 'seen', 'created_at']) &&
              data.courtId in ['court1', 'court2'] &&
-             data.reporterId == request.auth.uid &&
              data.seen is bool &&
              isValidDateString(data.created_at);
     }
@@ -221,13 +222,14 @@ service cloud.firestore {
              isValidDateString(data.created_at);
     }
 
-    // Aviso para todos os sócios. Só estes campos: sem texto livre e sem quem
-    // avisou, porque a denúncia é anônima e qualquer sócio pode ler o documento.
+    // Aviso para todos os sócios. Só estes campos, sem quem avisou, porque a
+    // denúncia é anônima e qualquer sócio pode ler o documento. Texto livre, só em
+    // "outro problema".
     function isValidClubNotice(data) {
-      return data.keys().hasOnly(['id', 'kind', 'courtId', 'date', 'startTime', 'endTime', 'created_at', 'expiresAt']) &&
-             hasRequiredFields(['kind', 'courtId', 'created_at', 'expiresAt']) &&
-             data.kind in ['empty', 'lights', 'maintenance'] &&
-             data.courtId in ['court1', 'court2'] &&
+      return data.keys().hasOnly(['id', 'kind', 'courtId', 'date', 'startTime', 'endTime', 'text', 'created_at', 'expiresAt']) &&
+             hasRequiredFields(['kind', 'created_at', 'expiresAt']) &&
+             ((data.kind in ['empty', 'lights', 'maintenance'] && data.courtId in ['court1', 'court2'] && !('text' in data)) ||
+              (data.kind == 'other' && data.text is string && data.text.size() > 0 && data.text.size() <= 500)) &&
              isValidDateString(data.created_at) &&
              isValidDateString(data.expiresAt);
     }

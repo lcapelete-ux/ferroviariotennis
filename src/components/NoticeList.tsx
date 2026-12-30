@@ -1,4 +1,4 @@
-import { AlertTriangle, BellRing, Lightbulb, X } from 'lucide-react';
+import { AlertTriangle, BellRing, Lightbulb, Wrench, X } from 'lucide-react';
 import { noticeText, type ClubNotice } from '../utils/notices';
 
 interface Props {
@@ -10,7 +10,7 @@ interface Props {
   onResolve?: (notice: ClubNotice) => void;
 }
 
-const ICONS = { released: BellRing, empty: BellRing, lights: Lightbulb, maintenance: AlertTriangle };
+const ICONS = { released: BellRing, empty: BellRing, lights: Lightbulb, maintenance: AlertTriangle, other: Wrench };
 
 export default function NoticeList({ notices, onDismiss, onOpenDate, onResolve }: Props) {
   if (notices.length === 0) return null;
@@ -26,7 +26,7 @@ export default function NoticeList({ notices, onDismiss, onOpenDate, onResolve }
             </div>
             <div className="flex-1 min-w-0">
               <p className="text-sm font-black text-amber-900 uppercase tracking-tight">{title}</p>
-              <p className="text-xs text-amber-700">{body}</p>
+              <p className="text-xs text-amber-700 whitespace-pre-line break-words">{body}</p>
               {notice.kind === 'released' && notice.date && (
                 <button
                   onClick={() => onOpenDate(notice.date!)}

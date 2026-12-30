@@ -59,8 +59,8 @@ export default function PushOptIn({ variant }: { variant: 'card' | 'settings' })
             {state === 'on' ? 'Avisos ativados' : 'Avisos no celular'}
           </p>
           <p className="text-xs text-zinc-600 mt-0.5 leading-relaxed">
-            {state === 'on' && 'Este celular toca quando uma quadra liberar, ficar vazia, sem manutenção ou com lâmpada queimada.'}
-            {state === 'off' && 'Saiba na hora quando uma quadra liberar, ficar vazia, sem manutenção ou com lâmpada queimada.'}
+            {state === 'on' && 'Este celular toca quando uma quadra liberar, ficar vazia ou tiver algum problema.'}
+            {state === 'off' && 'Saiba na hora quando uma quadra liberar, ficar vazia ou tiver algum problema.'}
             {state === 'blocked' && 'Os avisos estão bloqueados neste celular. Libere nas configurações de notificações do navegador e abra o app de novo.'}
             {state === 'install-first' && 'No iPhone, os avisos só funcionam com o app na Tela de Início: toque em Compartilhar, depois em "Adicionar à Tela de Início", e abra o app por lá.'}
           </p>

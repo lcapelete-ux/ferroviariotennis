@@ -3,18 +3,18 @@ import { useAuth } from '../context/AuthContext';
 import { Booking, UserProfile, Championship, ChampionshipRegistration, ChampionshipMatch, SetScore, DirtyCourtWarning } from '../types';
 import { format, startOfWeek, addDays, isSameDay, parseISO, setHours, setMinutes, isBefore, addMinutes, isAfter, getDay, isWithinInterval, addHours, subHours, differenceInCalendarWeeks } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
-import { isBookingOpen, getAvailableSlots, isDoublesOnly, calculateEndTime, getBookingLimit, isFridayOpenPlay as checkFridayOpenPlay } from '../utils/bookingRules';
+import { isBookingOpen, getAvailableSlots, isDoublesOnly, calculateEndTime, getBookingLimit, isFridayOpenPlay as checkFridayOpenPlay, nextFixedOccurrence } from '../utils/bookingRules';
 import { setWinner, matchWinnerFromSets, needsThirdSet, trimSets, formatSetsScore, setsWonCount } from '../utils/tennisScore';
 import { LogOut, User as UserIcon, Users, Calendar, Info, Clock, AlertCircle, Check, X, CalendarCheck, CalendarOff, GraduationCap, Edit2, Trash2, LayoutGrid, List, CalendarDays, UserCheck, Bell, Lightbulb, Smartphone, Trophy, UserPlus, Shield, Share2, RefreshCw, Menu, ChevronLeft, ChevronRight, Wrench, FileText } from 'lucide-react';
 import { logout, auth, db, handleFirestoreError, OperationType } from '../firebase';
-import { collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, getDocs, getDocsFromServer, query, where, orderBy, limit, getDoc, writeBatch, type QuerySnapshot, type WriteBatch } from 'firebase/firestore';
+import { collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, getDocs, getDocsFromServer, query, where, orderBy, limit, getDoc, writeBatch, type QuerySnapshot } from 'firebase/firestore';
 import { useNavigate } from 'react-router-dom';
 import clsx from 'clsx';
 import Modal from '../components/Modal';
 import { motion, AnimatePresence } from 'motion/react';
 import NoticeList from '../components/NoticeList';
 import PushOptIn from '../components/PushOptIn';
-import { publishNotice, pushNotice, refreshPush } from '../avisos';
+import { announceRelease, publishNotice, refreshPush } from '../avisos';
 import { courtName, type ClubNotice, type CourtId } from '../utils/notices';
 
 import { useSettings } from '../context/SettingsContext';
@@ -38,23 +38,6 @@ const fmtDate = (
   } catch {
     return fallback;
   }
-};
-
-/**
- * Next time a fixed (weekly) lesson is due to start, skipping dates already
- * provisionally released (exceptDates) and today's lesson once it has started.
- * Searches ~8 weeks ahead so releasing repeatedly queues up further weeks too.
- */
-const nextFixedOccurrence = (booking: Booking): Date => {
-  const now = new Date();
-  const [h, m] = booking.startTime.split(':').map(Number);
-  for (let i = 0; i < 60; i++) {
-    const start = setHours(setMinutes(addDays(now, i), m), h);
-    if (start.getDay() === booking.dayOfWeek && start > now && !booking.exceptDates?.includes(format(start, 'yyyy-MM-dd'))) {
-      return start;
-    }
-  }
-  return now;
 };
 
 const permissionHint = (err: any) => err?.code === 'permission-denied'
@@ -170,63 +153,32 @@ export default function Dashboard() {
     }
   }, [profile?.uid, profile?.fullName, profile?.phone]);
 
-  /** Saves an anonymous report for the admin and tries to e-mail it (best effort). */
-  const saveMaintenanceReport = async (message: string) => {
-    const ref = doc(collection(db, 'maintenance_reports'));
-    await setDoc(ref, { id: ref.id, message, status: 'pending', created_at: new Date().toISOString(), read: false });
-    fetch('/api/send-maintenance-report', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message }),
-    }).catch(err => console.warn('E-mail do relato não enviado:', err));
-  };
-
-  const handleSendMaintenanceReport = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!maintenanceReportMessage.trim()) return;
-
-    setIsSubmittingReport(true);
-    try {
-      await saveMaintenanceReport(maintenanceReportMessage);
-      setMaintenanceReportMessage('');
-      showAlert("Sucesso", "Sua notificação anônima foi enviada ao administrador. Obrigado!", 'success');
-    } catch (error) {
-      console.error('Error sending maintenance report:', error);
-      showAlert("Erro", permissionHint(error), 'error');
-    } finally {
-      setIsSubmittingReport(false);
-    }
-  };
-
-  /** One-tap report that goes to the admin and to every member, without the reporter's name. */
-  const handleQuickReport = (kind: 'lights' | 'maintenance') => {
-    const label = kind === 'lights' ? 'Lâmpada queimada' : 'Quadra sem manutenção';
-    const court = courtName(reportCourt);
-    if (activeNotices.some(n => n.kind === kind && n.courtId === reportCourt)) {
-      showAlert("Já avisado", `Os sócios já foram avisados sobre isso na ${court}.`, "info");
-      return;
-    }
+  /** Report without the reporter's name: kept for the admin and sent to every member.
+   *  The notice server also e-mails it to the club. */
+  const reportProblem = (
+    message: string,
+    notice: Pick<ClubNotice, 'kind' | 'courtId' | 'text'> & { id?: string },
+    hours: number,
+    onSaved?: () => void,
+  ) => {
     showConfirm(
       "Avisar Todos os Sócios",
-      `${label} na ${court}. O administrador e todos os sócios serão avisados, sem o seu nome.`,
+      `${message}\n\nTodos os sócios e a diretoria serão avisados, sem o seu nome.`,
       async () => {
         setIsSubmittingReport(true);
         try {
-          await saveMaintenanceReport(`${label} — ${court}`);
-          // The id says what happened (court + day/hour), so repeated reports collapse into one.
-          const result = await publishNotice({
-            id: `${kind}_${reportCourt}_${format(new Date(), kind === 'lights' ? 'yyyy-MM-dd' : 'yyyy-MM-dd-HH')}`,
-            kind,
-            courtId: reportCourt,
-            expiresAt: addHours(new Date(), kind === 'lights' ? 7 * 24 : 12).toISOString(),
-          });
+          const ref = doc(collection(db, 'maintenance_reports'));
+          const noticeId = notice.id ?? ref.id;
+          await setDoc(ref, { id: ref.id, noticeId, message, status: 'pending', created_at: new Date().toISOString(), read: false });
+          onSaved?.();
+          const result = await publishNotice({ ...notice, id: noticeId, expiresAt: addHours(new Date(), hours).toISOString() });
           if (result === 'blocked') {
             showAlert("Avisado em Parte", "O administrador recebeu, mas o aviso para todos ainda está bloqueado. Publique as regras novas no Firebase.", "warning");
           } else {
             showAlert("Sucesso", "Aviso enviado para todos os sócios. Obrigado!", "success");
           }
         } catch (error) {
-          console.error('Error sending quick report:', error);
+          console.error('Error sending report:', error);
           showAlert("Erro", permissionHint(error), 'error');
         } finally {
           setIsSubmittingReport(false);
@@ -235,6 +187,31 @@ export default function Dashboard() {
       undefined,
       "Avisar Todos",
       "Voltar"
+    );
+  };
+
+  const handleSendMaintenanceReport = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = maintenanceReportMessage.trim();
+    if (text) reportProblem(text, { kind: 'other', text }, 3 * 24, () => setMaintenanceReportMessage(''));
+  };
+
+  const handleQuickReport = (kind: 'lights' | 'maintenance') => {
+    const court = courtName(reportCourt);
+    // With a time it came from "Quadra Suja", which is another problem.
+    if (activeNotices.some(n => n.kind === kind && n.courtId === reportCourt && !n.startTime)) {
+      showAlert("Já avisado", `Os sócios já foram avisados sobre isso na ${court}.`, "info");
+      return;
+    }
+    reportProblem(
+      `${kind === 'lights' ? 'Lâmpada queimada' : 'Quadra sem manutenção'} — ${court}`,
+      {
+        // The id says what happened (court + day/hour), so repeated reports collapse into one.
+        id: `${kind}_${reportCourt}_${format(new Date(), kind === 'lights' ? 'yyyy-MM-dd' : 'yyyy-MM-dd-HH')}`,
+        kind,
+        courtId: reportCourt,
+      },
+      kind === 'lights' ? 7 * 24 : 12,
     );
   };
 
@@ -633,12 +610,12 @@ ${window.location.origin}`;
     setUserTotalBookings(weekBookings.length);
   }, [profile?.uid, profile?.fullName, bookings, selectedDate]);
 
-  // Notices to every member still in force: released slots, plus empty courts,
-  // burnt lamps and unlevelled courts.
+  // Notices to every member still in force: released slots, plus empty courts and
+  // reported problems.
   useEffect(() => {
     if (!profile?.uid) return;
     const listen = (source: string, apply: (docs: any[]) => void) => onSnapshot(
-      query(collection(db, source), where('expiresAt', '>', new Date().toISOString()), orderBy('expiresAt', 'desc'), limit(10)),
+      query(collection(db, source), where('expiresAt', '>', new Date().toISOString()), orderBy('expiresAt', 'desc'), limit(30)),
       snap => apply(snap.docs.map(d => ({ ...d.data(), id: d.id }))),
       error => console.warn(`${source} snapshot error:`, error),
     );
@@ -674,23 +651,6 @@ ${window.location.origin}`;
       console.error('Error resolving notice:', err);
       showAlert("Erro", permissionHint(err), "error");
     }
-  };
-
-  /** Adds the "court released" notice to a batch. Returns its id so the push can
-   *  go out after the commit, or null when the slot already started. */
-  const addReleaseNotice = (batch: WriteBatch, booking: Booking, dateStr: string): string | null => {
-    if (new Date(`${dateStr}T${booking.startTime}:00`) <= new Date()) return null;
-    const ref = doc(collection(db, 'slot_notifications'));
-    batch.set(ref, {
-      id: ref.id,
-      userId: profile?.uid,
-      courtId: booking.courtId,
-      date: dateStr,
-      startTime: booking.startTime,
-      created_at: new Date().toISOString(),
-      expiresAt: addHours(new Date(), 2).toISOString(),
-    });
-    return ref.id;
   };
 
   // Dirty-court warnings targeting the logged-in user, still unseen.
@@ -924,6 +884,15 @@ ${window.location.origin}`;
 
         batch.set(bookingRef, bookingData, { merge: true });
 
+        // Moved to another slot: the old one is free now, so every member is told.
+        let announce: (() => void) | null = null;
+        if (editingBooking) {
+          const oldDate = editingBooking.isFixed ? format(nextFixedOccurrence(editingBooking), 'yyyy-MM-dd') : editingBooking.date;
+          const moved = courtId !== editingBooking.courtId || startTime !== editingBooking.startTime ||
+            (fixed ? dayOfWeek !== parseISO(oldDate).getDay() : dateStr !== oldDate);
+          if (moved) announce = announceRelease(batch, editingBooking, oldDate);
+        }
+
         // Deduct credits
         if (!isPrivileged && !editingBooking && !isLastMinuteBooking_deduct) {
           // Only deduct if not professor/admin
@@ -939,6 +908,7 @@ ${window.location.origin}`;
         }
 
         await batch.commit();
+        announce?.();
 
         // Deliver any pending "quadra suja" warning now that the user made a new booking.
         if (dirtyCourtWarnings.length > 0) {
@@ -1112,7 +1082,7 @@ ${window.location.origin}`;
     
     showConfirm(
       "Acusar Quadra Vazia",
-      "Tem certeza que deseja reportar esta quadra como vazia? O administrador será notificado. Se for um agendamento comum, a vaga será liberada imediatamente.",
+      "Tem certeza que deseja reportar esta quadra como vazia? O administrador será notificado. Se for um agendamento comum, a vaga será liberada imediatamente e os sócios serão avisados. Seu nome não aparece para ninguém.",
       async () => {
         try {
           setIsBookingLoading(true);
@@ -1127,8 +1097,6 @@ ${window.location.origin}`;
             bookingDate: booking.date || 'Fixo',
             bookingTime: booking.startTime,
             type: 'empty_court_report',
-            reporterId: null, 
-            reporterName: 'Sócio Anônimo',
             created_at: new Date().toISOString(),
             read: false
           });
@@ -1174,23 +1142,23 @@ ${window.location.origin}`;
   };
 
   // Any member can flag that the court was left dirty after a match. The
-  // players involved get a warning delivered on their next booking, and the
-  // board sees it in Admin → Penalidades (for possible punição).
+  // players involved get a warning delivered on their next booking, the board
+  // sees it in Admin → Penalidades (for possible punição) and every member gets a
+  // notice without names. Nothing stored says who reported it.
   const handleReportDirtyCourt = (booking: Booking, slotDate: string) => {
     if (!profile) return;
     const accusedLabel = booking.userName + (booking.opponentName ? ` / ${booking.opponentName}` : '');
     showConfirm(
       "Acusar Quadra Suja",
-      `Confirma que ${accusedLabel} deixou a quadra suja (sem varrer/arrastar o saibro)? Os envolvidos serão avisados no próximo agendamento deles, a diretoria será notificada e os sócios recebem um aviso de quadra sem manutenção, sem nomes.`,
+      `Confirma que ${accusedLabel} deixou a quadra suja (sem varrer/arrastar o saibro)? Os envolvidos serão avisados no próximo agendamento deles, a diretoria será notificada e todos os sócios recebem um aviso, sem nomes. O seu nome não aparece para ninguém.`,
       async () => {
         try {
           setIsBookingLoading(true);
           const nowIso = new Date().toISOString();
-          const batch = writeBatch(db);
 
-          // 1. Notify the board — visible in Admin → Penalidades.
+          // 1. Notify the board — visible in Admin → Penalidades — and every member.
           const alertRef = doc(collection(db, 'admin_alerts'));
-          batch.set(alertRef, {
+          await setDoc(alertRef, {
             id: alertRef.id,
             userId: booking.userId,
             userName: booking.userName,
@@ -1199,13 +1167,20 @@ ${window.location.origin}`;
             bookingDate: booking.date || 'Fixo',
             bookingTime: booking.startTime,
             type: 'dirty_court_report',
-            reporterId: profile.uid,
-            reporterName: profile.fullName,
             created_at: nowIso,
             read: false,
           });
+          const notified = await publishNotice({
+            id: `maintenance_${booking.id}_${slotDate}`,
+            kind: 'maintenance',
+            courtId: booking.courtId as CourtId,
+            date: slotDate,
+            startTime: booking.startTime,
+            expiresAt: addHours(new Date(), 12).toISOString(),
+          }) !== 'blocked';
 
           // 2. Warn each registered player involved — delivered on their next booking.
+          const batch = writeBatch(db);
           const targets: { uid: string; name: string }[] = [{ uid: booking.userId, name: booking.userName }];
           if (booking.partnerId && booking.partnerId !== 'Visitante') {
             targets.push({ uid: booking.partnerId, name: booking.partnerName || 'Parceiro' });
@@ -1221,23 +1196,18 @@ ${window.location.origin}`;
               startTime: booking.startTime,
               userId: t.uid,
               userName: t.name,
-              reporterId: profile.uid,
-              reporterName: profile.fullName,
               seen: false,
               created_at: nowIso,
             });
           });
-
-          await batch.commit();
-          void publishNotice({
-            id: `maintenance_${booking.id}_${slotDate}`,
-            kind: 'maintenance',
-            courtId: booking.courtId as CourtId,
-            date: slotDate,
-            startTime: booking.startTime,
-            expiresAt: addHours(new Date(), 12).toISOString(),
-          });
-          showAlert("Sucesso", "Acusação registrada. Os envolvidos serão avisados no próximo agendamento deles.", "success");
+          try {
+            await batch.commit();
+          } catch (err) {
+            console.error('Error warning the players:', err);
+            showAlert("Avisado em Parte", `${notified ? 'A diretoria e os sócios foram avisados' : 'A diretoria foi avisada'}, mas o aviso aos jogadores ainda está bloqueado. Publique as regras novas no Firebase.`, "warning");
+            return;
+          }
+          showAlert("Sucesso", `Acusação registrada.${notified ? ' Todos os sócios foram avisados.' : ''} Os envolvidos verão um aviso no próximo agendamento deles.`, "success");
         } catch (err: any) {
           console.error('Error reporting dirty court:', err);
           showAlert("Erro ao Reportar", permissionHint(err), "error");
@@ -1395,13 +1365,14 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
 
         }
 
-        const noticeId = addReleaseNotice(batch, booking, booking.isFixed ? format(targetDate, 'yyyy-MM-dd') : booking.date);
+        const announce = announceRelease(batch, booking, booking.isFixed && mode === 'today' ? format(targetDate, 'yyyy-MM-dd') : undefined);
         await batch.commit();
-        if (noticeId) void pushNotice('slot_notifications', noticeId);
+        announce?.();
 
-        showAlert("Sucesso", booking.isFixed && mode === 'permanent' ? "Aula fixa removida permanentemente." :
+        const done = booking.isFixed && mode === 'permanent' ? "Aula fixa removida permanentemente." :
                  booking.isFixed && mode === 'today' ? `Quadra liberada para ${fmtDate(targetDate, "EEEE (dd/MM)", { locale: ptBR })}.` :
-                 "Agendamento cancelado com sucesso.", 'success');
+                 "Agendamento cancelado com sucesso.";
+        showAlert("Sucesso", announce ? `${done} Os sócios foram avisados.` : done, 'success');
       } catch (err) {
         console.error('Erro no cancelamento:', err);
         showAlert("Erro ao Cancelar", permissionHint(err), "error");
@@ -1510,9 +1481,9 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
             exceptDates: [...(booking.exceptDates || []), dateStr],
             updated_at: new Date().toISOString(),
           });
-          const noticeId = addReleaseNotice(batch, booking, dateStr);
+          const announce = announceRelease(batch, booking, dateStr);
           await batch.commit();
-          if (noticeId) void pushNotice('slot_notifications', noticeId);
+          announce?.();
           showAlert("Sucesso", `Quadra liberada para ${dateLabel}. Os sócios foram avisados.`, "success");
         } catch (err: any) {
           console.error('Erro ao liberar aula:', err);
@@ -2910,8 +2881,8 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
 
             <div className="max-w-2xl mx-auto space-y-6">
               <div className="bg-white rounded-3xl shadow-sm border border-zinc-200 p-6 sm:p-8">
-                <h3 className="font-black text-zinc-900 uppercase tracking-tight">Avisar todos os sócios</h3>
-                <p className="text-sm text-zinc-500 mt-1 mb-4">Escolha a quadra e toque no problema. Seu nome não aparece.</p>
+                <h3 className="font-black text-zinc-900 uppercase tracking-tight">Problema na quadra</h3>
+                <p className="text-sm text-zinc-500 mt-1 mb-4">Escolha a quadra e toque no problema. Todos os sócios são avisados, sem o seu nome.</p>
                 <div className="grid grid-cols-2 gap-2 mb-3">
                   {(['court1', 'court2'] as const).map(court => (
                     <button
@@ -2940,15 +2911,16 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                     </button>
                   ))}
                 </div>
+                <p className="text-xs text-zinc-500 mt-3">Quadra sem limpar? Na agenda, toque em <strong>Quadra Suja</strong> no horário de quem jogou.</p>
               </div>
 
               <div className="bg-white rounded-3xl shadow-sm border border-zinc-200 p-6 sm:p-8">
-                <h3 className="font-black text-zinc-900 uppercase tracking-tight mb-4">Outro problema (só o administrador vê)</h3>
+                <h3 className="font-black text-zinc-900 uppercase tracking-tight mb-4">Outro problema</h3>
                 <div className="flex gap-4 items-start mb-6 p-4 bg-amber-50 rounded-2xl border border-amber-100">
                   <Shield className="w-6 h-6 text-amber-600 shrink-0" />
                   <div className="text-sm text-amber-800">
                     <p className="font-bold">Privacidade Garantida</p>
-                    <p>Sua mensagem será enviada de forma <strong>totalmente anônima</strong>. O administrador não saberá quem enviou este alerta.</p>
+                    <p>Todos os sócios e a diretoria recebem o que você escrever, de forma <strong>totalmente anônima</strong>. Nem o administrador fica sabendo quem enviou.</p>
                   </div>
                 </div>
 
@@ -2959,6 +2931,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                       value={maintenanceReportMessage}
                       onChange={(e) => setMaintenanceReportMessage(e.target.value)}
                       placeholder="Ex: Banheiro sem papel, bomba d'água fazendo barulho..."
+                      maxLength={500}
                       className="w-full h-40 p-4 rounded-xl border-zinc-200 focus:ring-emerald-500 focus:border-emerald-500 text-sm"
                       required
                     ></textarea>
@@ -2979,7 +2952,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
                     ) : (
                       <Bell className="w-5 h-5" />
                     )}
-                    Enviar Notificação Anônima
+                    Avisar Todos
                   </button>
                 </form>
               </div>

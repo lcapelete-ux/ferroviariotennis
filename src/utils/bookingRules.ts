@@ -1,4 +1,5 @@
-import { isAfter, isBefore, setHours, setMinutes, startOfWeek, addDays, isSameDay } from 'date-fns';
+import { isAfter, isBefore, setHours, setMinutes, startOfWeek, addDays, isSameDay, format } from 'date-fns';
+import type { Booking } from '../types';
 
 export const getBookingLimit = (_now: Date = new Date()) => {
   // Nova regra: Limite fixo de 3 reservas ativas por semana
@@ -83,4 +84,21 @@ export const getPreviousSunday12PM = (now: Date = new Date()) => {
     sun = addDays(sun, -7);
   }
   return sun;
+};
+
+/**
+ * Next time a fixed (weekly) lesson is due to start, skipping dates already
+ * provisionally released (exceptDates) and today's lesson once it has started.
+ * Searches ~8 weeks ahead so releasing repeatedly queues up further weeks too.
+ */
+export const nextFixedOccurrence = (booking: Booking): Date => {
+  const now = new Date();
+  const [h, m] = booking.startTime.split(':').map(Number);
+  for (let i = 0; i < 60; i++) {
+    const start = setHours(setMinutes(addDays(now, i), m), h);
+    if (start.getDay() === booking.dayOfWeek && start > now && !booking.exceptDates?.includes(format(start, 'yyyy-MM-dd'))) {
+      return start;
+    }
+  }
+  return now;
 };

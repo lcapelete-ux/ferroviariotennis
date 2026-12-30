@@ -1,5 +1,8 @@
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { addHours, format, min } from 'date-fns';
+import { collection, doc, getDoc, setDoc, type WriteBatch } from 'firebase/firestore';
 import { auth, db } from './firebase';
+import type { Booking } from './types';
+import { nextFixedOccurrence } from './utils/bookingRules';
 import type { ClubNotice, NoticeSource } from './utils/notices';
 
 // Avisos para todos os sócios: grava no Firestore (aparece dentro do app) e pede
@@ -34,8 +37,10 @@ const call = async (body: object) => {
     keepalive: true, // termina o envio mesmo se a pessoa fechar o app
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(`Servidor de avisos respondeu ${res.status}`);
+  }).catch(() => { throw new Error('Sem conexão com o servidor de avisos. Confira a internet.'); });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data) throw new Error(data?.error ?? 'O servidor de avisos está fora do ar.');
+  return data;
 };
 
 const isIOS = () =>
@@ -138,3 +143,41 @@ export async function publishNotice(notice: Omit<ClubNotice, 'created_at'>): Pro
   void pushNotice('club_notices', notice.id);
   return 'sent';
 }
+
+/**
+ * Horário desmarcado: junta ao lote do cancelamento o aviso para todos os sócios.
+ * Devolve a função que toca os celulares, para chamar depois do commit, ou null
+ * se o horário já acabou. Sem `date`, vale o dia da reserva (na aula fixa, o da
+ * próxima aula).
+ */
+export function announceRelease(
+  batch: WriteBatch,
+  booking: Booking,
+  date = booking.isFixed ? format(nextFixedOccurrence(booking), 'yyyy-MM-dd') : booking.date,
+): (() => void) | null {
+  const now = new Date();
+  const start = new Date(`${date}T${booking.startTime}:00`);
+  const end = new Date(`${date}T${booking.endTime}:00`);
+  if (!(end > now)) return null;
+
+  const started = start <= now; // então a quadra está vazia agora
+  const source: NoticeSource = started ? 'club_notices' : 'slot_notifications';
+  const ref = doc(collection(db, source));
+  batch.set(ref, {
+    id: ref.id,
+    courtId: booking.courtId,
+    date,
+    startTime: booking.startTime,
+    created_at: now.toISOString(),
+    ...(started
+      ? { kind: 'empty', endTime: booking.endTime, expiresAt: end.toISOString() }
+      : { userId: auth.currentUser?.uid, expiresAt: min([start, addHours(now, 2)]).toISOString() }),
+  });
+  return () => void pushNotice(source, ref.id);
+}
+
+/** E-mail do clube, só para o admin. A chave do Resend fica no servidor e nunca volta. */
+export const clubEmail = (): Promise<{ to: string | null }> => call({ action: 'email-status' });
+
+/** Só guarda se um e-mail de teste sair. Sem `key`, continua valendo a que já está salva. */
+export const saveClubEmail = (to: string, key: string): Promise<{ to: string }> => call({ action: 'email-save', to, key });

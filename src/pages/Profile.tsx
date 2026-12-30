@@ -7,6 +7,7 @@ import { User, Phone, Save, ArrowLeft, Smartphone, Shield } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import Modal from '../components/Modal';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { announceRelease } from '../avisos';
 import { collection, doc, onSnapshot, updateDoc, setDoc, query, where, orderBy, getDocs, or, writeBatch, getDoc } from 'firebase/firestore';
 
 export default function Profile() {
@@ -160,23 +161,10 @@ export default function Profile() {
           }
         }
 
-        // Notificação de vaga liberada
-        const expiresAt = new Date();
-        expiresAt.setHours(expiresAt.getHours() + 2);
-
-        const notifRef = doc(collection(db, 'slot_notifications'));
-        batch.set(notifRef, {
-          id: notifRef.id,
-          userId: profile?.uid,
-          courtId: booking.courtId,
-          date: booking.date,
-          startTime: booking.startTime,
-          created_at: new Date().toISOString(),
-          expiresAt: expiresAt.toISOString()
-        });
-
+        const announce = announceRelease(batch, booking);
         await batch.commit();
-        showAlert("Sucesso", booking.isFixed ? "Aula fixa removida." : "Agendamento cancelado com sucesso.", 'success');
+        announce?.();
+        showAlert("Sucesso", `${booking.isFixed ? "Aula fixa removida." : "Agendamento cancelado com sucesso."}${announce ? ' Os sócios foram avisados.' : ''}`, 'success');
       } catch (err) {
         console.error('Erro no cancelamento:', err);
         handleFirestoreError(err, OperationType.WRITE, `bookings/${booking.id}`);

@@ -65,8 +65,6 @@
         "bookingDate": { "type": "string" },
         "bookingTime": { "type": "string" },
         "type": { "type": "string", "enum": ["late_cancellation_attempt", "no_show_report", "empty_court_report"] },
-        "reporterId": { "type": "string" },
-        "reporterName": { "type": "string" },
         "read": { "type": "boolean" },
         "created_at": { "type": "string", "format": "date-time" }
       },

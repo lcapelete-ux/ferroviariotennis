@@ -1,19 +1,25 @@
 import { createHash } from 'node:crypto';
 import { getStore } from '@netlify/blobs';
+import { Resend } from 'resend';
 import webpush, { type PushSubscription } from 'web-push';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { noticeText, type ClubNotice } from '../../src/utils/notices';
 
-// Servidor dos avisos no celular (Web Push).
+// Servidor dos avisos: toca os celulares (Web Push) e manda os problemas para o
+// e-mail do clube (Resend).
 //
-// Não precisa de nenhuma senha configurada: as chaves de push são criadas na
-// primeira visita e guardadas no Netlify Blobs, e quem chama é conferido lendo o
-// Firestore com o próprio login da pessoa, então valem as regras do banco.
+// O push não precisa de nenhuma senha configurada: as chaves são criadas na
+// primeira visita e guardadas no Netlify Blobs. O e-mail e a chave do Resend o
+// admin cadastra pelo app e ficam no mesmo lugar, porque as configurações do
+// Firestore são públicas. Quem chama é conferido lendo o Firestore com o próprio
+// login da pessoa, então valem as regras do banco.
 //
 //   GET                                  -> chave pública usada para ativar
 //   POST { action: 'subscribe', ... }    -> guarda este aparelho
 //   POST { action: 'unsubscribe', ... }  -> esquece este aparelho
 //   POST { action: 'notify', ... }       -> envia um aviso já salvo no Firestore
+//   POST { action: 'email-status' }      -> e-mail cadastrado (só admin)
+//   POST { action: 'email-save', ... }   -> testa e guarda e-mail e chave (só admin)
 //
 // O app chama /api/avisos; o netlify.toml encaminha /api/* para as funções.
 
@@ -27,7 +33,11 @@ const CONCURRENCY = 40;
 // impede que o servidor seja usado para chamar endereços arbitrários.
 const PUSH_HOSTS = /^https:\/\/([\w-]+\.)*(googleapis\.com|push\.apple\.com|push\.services\.mozilla\.com|notify\.windows\.com)\//;
 
+// Os problemas também vão para o e-mail do clube; horário livre, não.
+const BY_EMAIL = ['lights', 'maintenance', 'other'];
+
 interface Device { uid: string; subscription: PushSubscription }
+interface ClubEmail { to: string; key: string }
 
 const HEADERS = {
   'Cache-Control': 'no-store',
@@ -81,6 +91,47 @@ async function subscribe(uid: string, token: string, subscription: PushSubscript
   return json({ ok: true });
 }
 
+const clubEmail = async () => (await store().get('email', { type: 'json' })) as ClubEmail | null;
+
+/** Quem lê as denúncias é admin: a própria regra do banco responde. */
+const isAdmin = async (token: string) =>
+  (await fetch(`${DOCS}/admin_alerts?pageSize=1`, { headers: { Authorization: `Bearer ${token}` } })).ok;
+
+/** Devolve null se o e-mail saiu, ou o motivo de não ter saído. */
+async function sendEmail({ to, key }: ClubEmail, subject: string, text: string): Promise<string | null> {
+  const { error } = await new Resend(key).emails.send({ from: 'Tennis FFC <onboarding@resend.dev>', to, subject, text });
+  if (!error) return null;
+  console.error('[avisos] e-mail não enviado:', error.name, error.message);
+  // Sem domínio próprio, o Resend só entrega para o dono da conta.
+  if (/own email|testing emails|resend\.dev/i.test(error.message)) return 'Essa chave é de uma conta do Resend criada com outro e-mail. Crie a conta com o e-mail do clube e use a chave dela.';
+  if (/api key/i.test(error.message)) return 'O Resend não aceitou a chave. Copie de novo e cole aqui.';
+  return `O Resend não enviou o e-mail: ${error.message}`;
+}
+
+async function saveEmail(to: unknown, key: unknown) {
+  const next: ClubEmail = {
+    to: typeof to === 'string' ? to.trim() : '',
+    key: (typeof key === 'string' && key.trim()) || (await clubEmail())?.key || '',
+  };
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(next.to)) return json({ error: 'Confira o e-mail digitado.' }, 400);
+  // Também evita mandar ao Resend uma senha colada por engano.
+  if (!/^re_\w+$/.test(next.key)) return json({ error: 'A chave do Resend começa com re_. Copie de novo e cole aqui.' }, 400);
+  const problem = await sendEmail(next, 'Teste do app Tennis FFC', 'Funcionou! Os problemas que os sócios avisarem pelo app vão chegar neste e-mail.');
+  if (problem) return json({ error: problem }, 400);
+  await store().setJSON('email', next);
+  return json({ to: next.to });
+}
+
+async function emailNotice(notice: ClubNotice, { title, body }: { title: string; body: string }, createdAt: number) {
+  const club = await clubEmail();
+  if (!club) return false;
+  const when = new Date(createdAt).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', dateStyle: 'short', timeStyle: 'short' });
+  const lines = ['Um sócio avisou pelo app, sem se identificar:', body];
+  if (notice.kind === 'maintenance' && notice.startTime) lines.push('Quem jogou está no app, em Admin > Penalidades.');
+  lines.push('Todos os sócios também foram avisados. Quando estiver resolvido, toque em "Resolvido" no aviso, na tela inicial do app, para ele sair da tela de todos.');
+  return !(await sendEmail(club, `${title} ${when}`, lines.join('\n\n')));
+}
+
 async function notify(token: string, source: unknown, id: unknown, endpoint: unknown) {
   if ((source !== 'slot_notifications' && source !== 'club_notices') || typeof id !== 'string' || !/^[\w-]{1,200}$/.test(id)) {
     return json({ error: 'Aviso inválido.' }, 400);
@@ -100,7 +151,8 @@ async function notify(token: string, source: unknown, id: unknown, endpoint: unk
   if (!modified) return json({ sent: 0, duplicate: true });
 
   const notice = { ...found.fields, kind: source === 'slot_notifications' ? 'released' : found.fields.kind } as unknown as ClubNotice;
-  const payload = JSON.stringify({ ...noticeText(notice), tag: id });
+  const text = noticeText(notice);
+  const payload = JSON.stringify({ ...text, tag: id });
   const { publicKey, privateKey } = await vapidKeys();
   // Os serviços de push só aceitam contato https.
   const subject = (process.env.URL || `https://${firebaseConfig.authDomain}`).replace(/^http:/, 'https:');
@@ -116,7 +168,7 @@ async function notify(token: string, source: unknown, id: unknown, endpoint: unk
   const { blobs: devices } = await db.list({ prefix: 'devices/' });
   const queue = devices.map(b => b.key).filter(key => key !== own);
   let sent = 0, failed = 0;
-  await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
+  const ring = async () => {
     for (let key = queue.pop(); key; key = queue.pop()) {
       const device = (await db.get(key, { type: 'json' })) as Device | null;
       if (!device) continue;
@@ -130,13 +182,17 @@ async function notify(token: string, source: unknown, id: unknown, endpoint: unk
         else { failed++; console.error('[avisos] falha no envio:', status ?? err, body ?? ''); }
       }
     }
-  }));
+  };
+  const [emailed] = await Promise.all([
+    BY_EMAIL.includes(notice.kind) && emailNotice(notice, text, found.createTime),
+    ...Array.from({ length: CONCURRENCY }, ring),
+  ]);
 
-  console.log(`[avisos] ${notice.kind}: tocou ${sent} de ${devices.length} aparelhos, ${failed} falhas`);
+  console.log(`[avisos] ${notice.kind}: tocou ${sent} de ${devices.length} aparelhos, ${failed} falhas, e-mail ${emailed ? 'enviado' : 'não'}`);
 
   const { blobs: old } = await db.list({ prefix: 'sent/' });
   await Promise.all(old.filter(b => Number(b.key.split('/')[1]) < hour - 1).map(b => db.delete(b.key)));
-  return json({ sent, failed });
+  return json({ sent, failed, emailed });
 }
 
 export default async (req: Request) => {
@@ -159,6 +215,10 @@ export default async (req: Request) => {
         return json({ ok: true });
       case 'notify':
         return await notify(token, body.source, body.id, body.endpoint);
+      case 'email-status':
+      case 'email-save':
+        if (!(await isAdmin(token))) return json({ error: 'Só o administrador pode ver e mudar o e-mail do clube.' }, 403);
+        return body.action === 'email-save' ? await saveEmail(body.to, body.key) : json({ to: (await clubEmail())?.to ?? null });
       default:
         return json({ error: 'Pedido inválido.' }, 400);
     }

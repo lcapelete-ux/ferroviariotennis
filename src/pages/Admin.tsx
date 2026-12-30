@@ -7,7 +7,9 @@ import { ptBR } from 'date-fns/locale';
 import { Shield, Users, Calendar as CalendarIcon, AlertTriangle, Download, Trophy, ArrowRight, ArrowLeft, Trash2, FileText, Bell, CheckCircle, Plus, X, ShieldAlert, AlertCircle, Settings, Search } from 'lucide-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import Modal from '../components/Modal';
+import ClubEmail from '../components/ClubEmail';
 import { app, auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { announceRelease } from '../avisos';
 import { collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, getDocs, query, where, orderBy, limit, getDoc, writeBatch } from 'firebase/firestore';
 import { AdminAlert, MaintenanceReport } from '../types';
 import clsx from 'clsx';
@@ -421,8 +423,12 @@ export default function Admin() {
       `Marcar ${booking.userName} como não compareceu?`,
       async () => {
         try {
-          await updateDoc(doc(db, 'bookings', booking.id), { status: 'no-show' });
-          
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'bookings', booking.id), { status: 'no-show' });
+          const announce = announceRelease(batch, booking); // null se o jogo já acabou
+          await batch.commit();
+          announce?.();
+
           showConfirm(
             "Aplicar Bloqueio?",
             "Deseja aplicar um bloqueio de 7 dias a este usuário?",
@@ -441,17 +447,21 @@ export default function Admin() {
     );
   };
 
-  const handleCancelBooking = async (bookingId: string) => {
+  const handleCancelBooking = async (booking: Booking) => {
     showConfirm(
       "Cancelar Agendamento",
       "Cancelar este agendamento?",
       async () => {
         try {
-          await updateDoc(doc(db, 'bookings', bookingId), { status: 'cancelled' });
-          showAlert("Sucesso", "Agendamento cancelado.", 'success');
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'bookings', booking.id), { status: 'cancelled' });
+          const announce = announceRelease(batch, booking);
+          await batch.commit();
+          announce?.();
+          showAlert("Sucesso", `Agendamento cancelado.${announce ? ' Os sócios foram avisados.' : ''}`, 'success');
         } catch (error) {
           console.error('Error cancelling booking:', error);
-          handleFirestoreError(error, OperationType.UPDATE, `bookings/${bookingId}`);
+          handleFirestoreError(error, OperationType.UPDATE, `bookings/${booking.id}`);
           showAlert("Erro", "Não foi possível cancelar o agendamento.", "error");
         }
       }
@@ -566,17 +576,20 @@ export default function Admin() {
     }
   };
 
-  const handleDeleteReport = async (reportId: string) => {
+  const handleDeleteReport = async (report: MaintenanceReport) => {
     showConfirm(
       "Excluir Relato",
-      "Deseja excluir permanentemente esta notificação?",
+      "Deseja excluir permanentemente este relato? O aviso também sai da tela dos sócios.",
       async () => {
         try {
-          await deleteDoc(doc(db, 'maintenance_reports', reportId));
-          showAlert("Sucesso", "Notificação excluída.", 'success');
+          const batch = writeBatch(db);
+          batch.delete(doc(db, 'maintenance_reports', report.id));
+          if (report.noticeId) batch.delete(doc(db, 'club_notices', report.noticeId));
+          await batch.commit();
+          showAlert("Sucesso", "Relato excluído.", 'success');
         } catch (error) {
           console.error('Error deleting report:', error);
-          handleFirestoreError(error, OperationType.DELETE, `maintenance_reports/${reportId}`);
+          handleFirestoreError(error, OperationType.DELETE, `maintenance_reports/${report.id}`);
           showAlert("Erro", "Não foi possível excluir o relato.", "error");
         }
       }
@@ -1824,7 +1837,7 @@ export default function Admin() {
                   {booking.status === 'confirmed' && (
                     <div className="flex flex-wrap gap-2 shrink-0">
                       <button
-                        onClick={() => handleCancelBooking(booking.id)}
+                        onClick={() => handleCancelBooking(booking)}
                         className="px-3 py-1 text-xs font-medium text-zinc-700 bg-zinc-100 rounded hover:bg-zinc-200"
                       >
                         Cancelar
@@ -1876,14 +1889,14 @@ export default function Admin() {
                           <>
                             <h4 className="text-sm font-bold text-red-700">🧹 Quadra Suja Reportada</h4>
                             <p className="text-xs text-zinc-700">
-                              <span className="font-bold">{alert.reporterName}</span> reportou que <span className="font-bold">{alert.userName}</span> deixou a quadra suja ({fmt(alert.bookingDate, 'dd/MM')} às {alert.bookingTime}). Os envolvidos já foram avisados para o próximo jogo.
+                              Um sócio reportou que <span className="font-bold">{alert.userName}</span> deixou a quadra suja ({fmt(alert.bookingDate, 'dd/MM')} às {alert.bookingTime}). Os envolvidos já foram avisados para o próximo jogo.
                             </p>
                           </>
                         ) : (
                           <>
                             <h4 className="text-sm font-bold text-red-700">Quadra Vazia Reportada</h4>
                             <p className="text-xs text-zinc-700">
-                              <span className="font-bold">{alert.reporterName}</span> reportou que a quadra estava vazia no horário de <span className="font-bold">{alert.userName}</span> ({fmt(alert.bookingDate, 'dd/MM')} às {alert.bookingTime}).
+                              Um sócio reportou que a quadra estava vazia no horário de <span className="font-bold">{alert.userName}</span> ({fmt(alert.bookingDate, 'dd/MM')} às {alert.bookingTime}).
                             </p>
                           </>
                         )}
@@ -1957,7 +1970,7 @@ export default function Admin() {
                         </button>
                       )}
                       <button
-                        onClick={() => handleDeleteReport(report.id)}
+                        onClick={() => handleDeleteReport(report)}
                         className="p-2 text-zinc-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors shrink-0"
                         title="Excluir Relato"
                       >
@@ -2123,6 +2136,8 @@ export default function Admin() {
                     />
                   </button>
                 </div>
+
+                <ClubEmail />
 
                 <div className="p-4 bg-red-50 rounded-xl border border-red-100">
                   <h4 className="font-bold text-red-900 flex items-center gap-2">

@@ -23,8 +23,6 @@ export interface AdminAlert {
   bookingDate: string;
   bookingTime: string;
   type: 'late_cancellation_attempt' | 'no_show_report' | 'empty_court_report' | 'dirty_court_report';
-  reporterId?: string;
-  reporterName?: string;
   created_at: string;
   read: boolean;
 }
@@ -39,8 +37,6 @@ export interface DirtyCourtWarning {
   startTime: string;
   userId: string;      // the accused player this warning targets
   userName: string;
-  reporterId: string;
-  reporterName: string;
   seen: boolean;        // marked true once delivered on the user's next booking
   created_at: string;
 }
@@ -142,6 +138,7 @@ export interface MaintenanceReport {
   id: string;
   message: string;
   status: 'pending' | 'resolved';
+  noticeId?: string; // aviso em club_notices que saiu junto
   created_at: string;
   read: boolean;
 }
