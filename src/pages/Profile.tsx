@@ -5,6 +5,7 @@ import { format, parseISO, addDays, setHours, setMinutes, addMinutes, isAfter, s
 import { ptBR } from 'date-fns/locale';
 import { User, Phone, Save, ArrowLeft, Smartphone, Shield } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import { versionLabel } from '../utils/autoUpdate';
 import Modal from '../components/Modal';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { announceRelease } from '../avisos';
@@ -391,6 +392,7 @@ Corra, pois as vagas costumam ser preenchidas rapidamente!`;
             </div>
           </div>
         </div>
+        <p className="mt-6 text-center text-xs text-zinc-400">Versão {versionLabel}</p>
       </main>
 
       <Modal

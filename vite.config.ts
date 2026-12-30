@@ -1,14 +1,27 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import {defineConfig, loadEnv} from 'vite';
+import {defineConfig, loadEnv, type Plugin} from 'vite';
+
+// Muda a cada publicação. Vai dentro do app e no version.json; quando os dois
+// diferem, o app aberto no celular sabe que saiu versão nova.
+const APP_VERSION = String(Date.now());
+
+const versionFile = (): Plugin => ({
+    name: 'version-file',
+    apply: 'build',
+    generateBundle() {
+          this.emitFile({type: 'asset', fileName: 'version.json', source: JSON.stringify({version: APP_VERSION})});
+    },
+});
 
 export default defineConfig(({mode}) => {
     const env = loadEnv(mode, '.', '');
     return {
           base: '/ferroviariotennis/',
-          plugins: [react(), tailwindcss()],
+          plugins: [react(), tailwindcss(), versionFile()],
           define: {
+                  '__APP_VERSION__': JSON.stringify(APP_VERSION),
                   'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
           },
           resolve: {

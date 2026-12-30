@@ -3,6 +3,7 @@ import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 import {removeOldServiceWorkers} from './utils/serviceWorkers';
+import {startAutoUpdate} from './utils/autoUpdate';
 
 removeOldServiceWorkers().catch(() => {});
 
@@ -21,3 +22,5 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </StrictMode>,
 );
+
+startAutoUpdate();
